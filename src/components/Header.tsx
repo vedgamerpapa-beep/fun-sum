@@ -70,7 +70,7 @@ export function Header({ activeSection, onSelectSection, onGenerateNewSet }: Hea
         aria-label="Mobile navigation"
         className="flex md:hidden items-center justify-between border-t border-slate-100 px-4 py-2 text-xs font-medium"
       >
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.map((item, index) => {
           const isActive = activeSection === item.id;
           return (
             <button
@@ -78,6 +78,8 @@ export function Header({ activeSection, onSelectSection, onGenerateNewSet }: Hea
               type="button"
               onClick={() => onSelectSection(item.id)}
               className={`px-2 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                index === 2 ? 'border-[#6c4563] ' : ''
+              }${
                 isActive
                   ? 'bg-blue-50 text-blue-700 font-semibold'
                   : 'text-slate-600 hover:text-slate-900'

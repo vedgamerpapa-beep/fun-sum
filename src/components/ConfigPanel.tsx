@@ -68,7 +68,7 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
   return (
     <aside
       aria-label="Sum generator controls"
-      className="no-print rounded-xl border border-slate-200 bg-white p-6"
+      className="no-print rounded-xl border border-[#f0e2e3] bg-white p-6"
     >
       <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
         <div>
@@ -134,6 +134,8 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
         <div className="grid grid-cols-2 gap-2">
           {PRESET_KEYS.map((key) => {
             const isActive = config.preset === key;
+            const borderOverride = key === 'primary' ? 'border-[#fc1515]' : '';
+            const bgOverride = key === 'challenge' ? 'bg-[#ffffff]' : '';
             return (
               <button
                 key={key}
@@ -141,8 +143,8 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
                 onClick={() => applyPreset(key)}
                 className={`min-h-[40px] rounded-lg border px-3 py-2 text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   isActive
-                    ? 'border-blue-600 bg-blue-600 text-white'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    ? `${borderOverride || 'border-blue-600'} ${bgOverride || 'bg-blue-600'} text-white`
+                    : `${borderOverride || 'border-slate-200'} ${bgOverride || 'bg-white'} text-slate-700 hover:bg-slate-50`
                 }`}
               >
                 {PRESET_RANGES[key].label}
