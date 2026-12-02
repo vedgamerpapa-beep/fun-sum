@@ -32,6 +32,7 @@ interface TestSummaryStageProps {
   onReviewSheetPage: (pageNumber: number) => void;
   onRetakeQuiz: () => void;
   onBackToTopics: () => void;
+  onViewChapterRecords?: () => void;
 }
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'] as const;
@@ -85,6 +86,7 @@ export function TestSummaryStage({
   onReviewSheetPage,
   onRetakeQuiz,
   onBackToTopics,
+  onViewChapterRecords,
 }: TestSummaryStageProps) {
   const [copiedType, setCopiedType] = useState<'text' | 'link' | null>(null);
 
@@ -221,7 +223,7 @@ export function TestSummaryStage({
         {/* 4-Column Quantitative Metrics Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 py-6 border-b border-slate-200">
           <div>
-            <div className="text-xs font-medium text-slate-500">Score</div>
+            <div className="text-xs font-medium text-slate-500">Marks Obtained</div>
             <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
               {correctCount}/{totalAttempted}
             </div>
@@ -485,6 +487,16 @@ export function TestSummaryStage({
           >
             Change Class / Topic
           </button>
+
+          {onViewChapterRecords && (
+            <button
+              type="button"
+              onClick={onViewChapterRecords}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-blue-600 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap shrink-0"
+            >
+              View All Chapter Records
+            </button>
+          )}
         </div>
       </div>
     </section>

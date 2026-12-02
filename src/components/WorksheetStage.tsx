@@ -1,20 +1,41 @@
 import { useState } from 'react';
 import { Check, Copy, Eye, EyeOff, Printer, RefreshCw } from 'lucide-react';
 import { GeneratorConfig, MathSum } from '../types/math';
-import { formatOperationsLabel, formatWorksheetPlainText } from '../utils/mathGenerator';
+import {
+  applyClassDifficultyToConfig,
+  CLASS_DIFFICULTY_PROFILES,
+  formatOperationsLabel,
+  formatWorksheetPlainText,
+} from '../utils/mathGenerator';
 
 interface WorksheetStageProps {
   sums: MathSum[];
   config: GeneratorConfig;
+  onConfigChange: (next: GeneratorConfig) => void;
   onRegenerate: () => void;
 }
 
-export function WorksheetStage({ sums, config, onRegenerate }: WorksheetStageProps) {
-  const [title, setTitle] = useState('Arithmetic Practice Sheet');
+const CLASS_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+
+export function WorksheetStage({
+  sums,
+  config,
+  onConfigChange,
+  onRegenerate,
+}: WorksheetStageProps) {
+  const [customTitle, setCustomTitle] = useState<string | null>(null);
   const [columns, setColumns] = useState<1 | 2 | 3>(2);
   const [showAnswers, setShowAnswers] = useState(false);
   const [includeStudentFields, setIncludeStudentFields] = useState(true);
   const [copied, setCopied] = useState(false);
+
+  const activeClassProfile =
+    config.classLevel !== null ? CLASS_DIFFICULTY_PROFILES[config.classLevel] : null;
+  const title =
+    customTitle ??
+    (activeClassProfile
+      ? `${activeClassProfile.label} Arithmetic Worksheet`
+      : 'Arithmetic Practice Sheet');
 
   const handleCopyText = async () => {
     const text = formatWorksheetPlainText(title, sums, showAnswers);
@@ -43,6 +64,31 @@ export function WorksheetStage({ sums, config, onRegenerate }: WorksheetStagePro
       {/* Toolbar (hidden on print) */}
       <div className="no-print flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="worksheet-class-select"
+              className="text-xs font-semibold text-slate-700 whitespace-nowrap"
+            >
+              Class Difficulty:
+            </label>
+            <select
+              id="worksheet-class-select"
+              value={config.classLevel ?? ''}
+              onChange={(e) => {
+                const nextClass = e.target.value === '' ? null : Number(e.target.value);
+                onConfigChange(applyClassDifficultyToConfig(config, nextClass));
+              }}
+              className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              <option value="">Custom / General</option>
+              {CLASS_OPTIONS.map((num) => (
+                <option key={num} value={num}>
+                  Class {num} ({CLASS_DIFFICULTY_PROFILES[num].stage})
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
             {([1, 2, 3] as const).map((col) => (
               <button
@@ -138,10 +184,11 @@ export function WorksheetStage({ sums, config, onRegenerate }: WorksheetStagePro
               type="text"
               aria-label="Worksheet title"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => setCustomTitle(e.target.value)}
               className="w-full sm:w-auto flex-1 font-display text-2xl font-bold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-600 focus:outline-none pb-0.5"
             />
             <span className="text-xs font-medium text-slate-500 whitespace-nowrap">
+              {activeClassProfile ? `${activeClassProfile.label} (${activeClassProfile.stage}) · ` : ''}
               {formatOperationsLabel(config.operations)} · {sums.length} Sums · Range{' '}
               {config.minNumber}–{config.maxNumber}
             </span>

@@ -11,6 +11,31 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const MODEL_NAME = 'gemini-4-hydrogen';
 const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
+const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+
+type AiProvider = 'chatgpt' | 'gemini';
+
+// Track per-model quota cooldowns so an exhausted free-tier daily model is skipped immediately
+const modelCooldownUntil = new Map<string, number>();
+
+function hasGeminiKey(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
+function hasOpenAIKey(): boolean {
+  const apiKey = process.env.OPENAI_API_KEY;
+  return Boolean(apiKey && apiKey !== 'MY_OPENAI_API_KEY');
+}
+
+function resolveProvider(requested?: string): AiProvider {
+  if (requested === 'chatgpt') return 'chatgpt';
+  if (requested === 'gemini') return 'gemini';
+  if (requested === 'auto') {
+    return hasOpenAIKey() ? 'chatgpt' : 'gemini';
+  }
+  return 'gemini';
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -27,10 +52,66 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function getOpenAIConfig(): { apiKey: string; model: string } {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
+    throw new Error(
+      'OPENAI_API_KEY is not configured. Add OPENAI_API_KEY in Settings > Secrets to stream sheets via ChatGPT, or switch to Gemini.'
+    );
+  }
+  return { apiKey, model: DEFAULT_OPENAI_MODEL };
+}
+
+async function callOpenAIChatJson(
+  systemInstruction: string,
+  userPrompt: string
+): Promise<string> {
+  const { apiKey, model } = getOpenAIConfig();
+  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      response_format: { type: 'json_object' },
+      temperature: 0.5,
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    let errMsg = `OpenAI ChatGPT error (${response.status})`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: { message?: string; code?: string } };
+      if (parsed?.error?.message) {
+        errMsg = `OpenAI (${response.status}): ${parsed.error.message}`;
+      }
+    } catch {
+      if (errText) errMsg = `OpenAI (${response.status}): ${errText.slice(0, 220)}`;
+    }
+    throw new Error(errMsg);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string | null } }>;
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (!content) {
+    throw new Error('Empty response received from ChatGPT.');
+  }
+  return content;
+}
+
 function extractJsonObject(raw: string): unknown {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
-    throw new Error('Empty response received from Gemini.');
+    throw new Error('Empty response received from AI model.');
   }
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
@@ -42,26 +123,66 @@ function extractJsonObject(raw: string): unknown {
     if (firstBrace !== -1 && lastBrace > firstBrace) {
       return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
     }
-    throw new Error('Could not parse structured JSON from Gemini response.');
+    throw new Error('Could not parse structured JSON from AI response.');
   }
 }
 
-async function withRetry<T>(fn: (modelName: string) => Promise<T>, retries = 3): Promise<T> {
+function isQuotaOrRateError(message: string): boolean {
+  return (
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('429') ||
+    message.includes('quota')
+  );
+}
+
+function recordModelCooldown(modelName: string, message: string): void {
+  const isDailyQuota =
+    message.includes('GenerateRequestsPerDay') ||
+    message.includes('PerDay') ||
+    message.includes('FreeTier');
+  if (isDailyQuota) {
+    // Skip exhausted daily-quota model for 1 hour in this server process
+    modelCooldownUntil.set(modelName, Date.now() + 60 * 60 * 1000);
+  } else if (isQuotaOrRateError(message)) {
+    // Short-term RPM cooldown
+    modelCooldownUntil.set(modelName, Date.now() + 20 * 1000);
+  }
+}
+
+async function withRetry<T>(fn: (modelName: string) => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const candidates = [MODEL_NAME, FALLBACK_MODEL_NAME].filter(
+    (m) => (modelCooldownUntil.get(m) ?? 0) <= now
+  );
+  // If both cooled down briefly, still try fallback once
+  const attemptModels =
+    candidates.length > 0
+      ? [...candidates, ...(candidates.includes(FALLBACK_MODEL_NAME) ? [] : [FALLBACK_MODEL_NAME])]
+      : [FALLBACK_MODEL_NAME];
+
   let lastError: unknown;
-  const models = [MODEL_NAME, MODEL_NAME, FALLBACK_MODEL_NAME, MODEL_NAME];
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const targetModel = models[attempt] || MODEL_NAME;
+  for (let attempt = 0; attempt < attemptModels.length; attempt++) {
+    const targetModel = attemptModels[attempt];
     try {
       return await fn(targetModel);
     } catch (err) {
       lastError = err;
       const message = err instanceof Error ? err.message : String(err);
-      console.error(`[Gemini attempt ${attempt + 1} (${targetModel}) error]:`, message);
-      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED') || message.includes('not configured')) {
+      if (
+        message.includes('API_KEY_INVALID') ||
+        message.includes('PERMISSION_DENIED') ||
+        message.includes('not configured')
+      ) {
         throw err;
       }
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      recordModelCooldown(targetModel, message);
+      if (attempt < attemptModels.length - 1) {
+        console.warn(
+          `[Gemini fallback] ${targetModel} unavailable, switching to ${attemptModels[attempt + 1]}.`
+        );
+        await new Promise((r) => setTimeout(r, 400));
+      } else {
+        console.error(`[Gemini failed on ${targetModel}]:`, message);
       }
     }
   }
@@ -86,10 +207,32 @@ function formatErrorStatus(err: unknown): { status: number; message: string } {
   if (cleanMessage.includes('not configured')) {
     return { status: 503, message: cleanMessage };
   }
+  if (cleanMessage.includes('OpenAI (401)') || cleanMessage.includes('Incorrect API key')) {
+    return {
+      status: 403,
+      message: 'Invalid OpenAI API key. Please check OPENAI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (cleanMessage.includes('OpenAI (429)')) {
+    return {
+      status: 429,
+      message: cleanMessage,
+    };
+  }
   if (cleanMessage.includes('PERMISSION_DENIED') || cleanMessage.includes('API_KEY_INVALID')) {
     return { status: 403, message: 'Invalid or unauthorized Gemini API key. Check Settings > Secrets.' };
   }
   if (cleanMessage.includes('RESOURCE_EXHAUSTED') || cleanMessage.includes('429')) {
+    if (
+      cleanMessage.includes('PerDay') ||
+      cleanMessage.includes('exceeded your current quota')
+    ) {
+      return {
+        status: 429,
+        message:
+          'Daily free-tier Gemini API quota reached. Please try again later or select a billing-enabled API key in Settings > Secrets.',
+      };
+    }
     return {
       status: 429,
       message: 'AI study generator is temporarily busy (rate limit). Please click again in a few seconds.',
@@ -107,6 +250,14 @@ function formatErrorStatus(err: unknown): { status: number; message: string } {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/curriculum/providers', (_req, res) => {
+    res.json({
+      chatgptConfigured: hasOpenAIKey(),
+      geminiConfigured: hasGeminiKey(),
+      openAiModel: DEFAULT_OPENAI_MODEL,
+    });
+  });
 
   // 1. Sync daily topics for a selected class using Google Search Grounding
   app.post('/api/curriculum/topics', async (req, res) => {
@@ -155,7 +306,7 @@ Return ONLY valid JSON (no commentary outside JSON) with this exact structure:
     }
   ]
 }
-Provide 4 to 6 comprehensive core topics tailored precisely to ${className}'s thinking capability.`;
+Provide EXACTLY 6 comprehensive core topics tailored precisely to ${className}'s thinking capability.`;
 
       const result = await withRetry(async (model) => {
         const response = await ai.models.generateContent({
@@ -191,12 +342,25 @@ Provide 4 to 6 comprehensive core topics tailored precisely to ${className}'s th
         throw new Error('Model returned no topics for this class.');
       }
 
+      const normalizedTopics = parsed.topics.slice(0, 6);
+      if (normalizedTopics.length < 6 && Array.isArray(baselineTopics)) {
+        const existingIds = new Set(
+          normalizedTopics.map((t) => (t as { id?: string })?.id).filter(Boolean),
+        );
+        for (const baseTopic of baselineTopics) {
+          if (normalizedTopics.length >= 6) break;
+          if (!existingIds.has((baseTopic as { id?: string })?.id)) {
+            normalizedTopics.push(baseTopic);
+          }
+        }
+      }
+
       res.json({
         classNumber,
         board,
         syncedDate: dateStr,
         updateSummary: parsed.updateSummary || `Topics synchronized with ${board} updates for ${dateStr}.`,
-        topics: parsed.topics,
+        topics: normalizedTopics,
         sources: sources.slice(0, 6),
       });
     } catch (err) {
@@ -265,7 +429,8 @@ Provide 4 to 6 comprehensive core topics tailored precisely to ${className}'s th
   ];
 
   async function generateSheetBatch(
-    ai: GoogleGenAI,
+    provider: AiProvider,
+    ai: GoogleGenAI | null,
     params: {
       className: string;
       thinkingCapability: string;
@@ -313,21 +478,51 @@ Pages to generate right now:
 - "speedTip": 1 practical shortcut for solving faster.
 - "quickCheckNote": 1 key fact that will be tested in the quiz.`;
 
-    const response = await withRetry((model) =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          thinkingConfig: {
-            thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+    let rawJsonText = '';
+    if (provider === 'chatgpt') {
+      const jsonContract = `Return ONLY valid JSON with this exact schema:
+{
+  "summaryOverview": "1-2 sentence overview of the topic",
+  "pages": [
+    {
+      "pageNumber": number,
+      "title": "string",
+      "sectionTag": "string",
+      "learningObjective": "string",
+      "explanation": "string",
+      "keyFormulasOrRules": ["string"],
+      "exampleProblem": "string",
+      "exampleSteps": ["string"],
+      "exampleAnswer": "string",
+      "speedTip": "string",
+      "quickCheckNote": "string"
+    }
+  ]
+}
+Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endPage}.`;
+      rawJsonText = await callOpenAIChatJson(
+        'You are an expert mathematics educator creating structured 10-page study sheets in strict JSON.',
+        `${prompt}\n\n${jsonContract}`
+      );
+    } else {
+      const geminiClient = ai ?? getGeminiClient();
+      const response = await withRetry((model) =>
+        geminiClient.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            thinkingConfig: {
+              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+            },
+            responseMimeType: 'application/json',
+            responseSchema: SHEET_PAGE_SCHEMA,
           },
-          responseMimeType: 'application/json',
-          responseSchema: SHEET_PAGE_SCHEMA,
-        },
-      })
-    );
+        })
+      );
+      rawJsonText = response.text ?? '';
+    }
 
-    const parsed = extractJsonObject(response.text ?? '') as {
+    const parsed = extractJsonObject(rawJsonText) as {
       summaryOverview?: string;
       pages?: Array<Record<string, unknown>>;
     };
@@ -358,8 +553,11 @@ Pages to generate right now:
     };
   }
 
-  // 2a. Stream 10-page Core Topic Study Sheet progressively (1-2 immediately, then 3-6, then 7-10)
-  app.post('/api/curriculum/sheet-stream', async (req, res) => {
+  async function handleSheetStream(
+    req: express.Request,
+    res: express.Response,
+    defaultProvider: AiProvider | 'auto'
+  ) {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -384,6 +582,7 @@ Pages to generate right now:
         coreSubtopics = [],
         refreshNumber = 0,
         variationSeed = Date.now().toString(36),
+        provider: requestedProvider,
       } = req.body ?? {};
 
       if (!className || !topicTitle) {
@@ -392,9 +591,14 @@ Pages to generate right now:
         return;
       }
 
-      sendEvent('status', { message: 'Writing Pages 1–2 with AI...' });
+      const activeProvider = resolveProvider(
+        typeof requestedProvider === 'string' ? requestedProvider : defaultProvider
+      );
+      const providerLabel = activeProvider === 'chatgpt' ? 'ChatGPT' : 'Gemini AI';
 
-      const ai = getGeminiClient();
+      sendEvent('status', { message: `Writing Pages 1–3 with ${providerLabel}...` });
+
+      const ai = activeProvider === 'gemini' ? getGeminiClient() : null;
       const todayDate = new Date().toISOString().slice(0, 10);
       const sharedParams = {
         className,
@@ -410,7 +614,7 @@ Pages to generate right now:
         variationSeed: String(variationSeed),
       };
 
-      const batch1 = await generateSheetBatch(ai, sharedParams, 1, 2);
+      const batch1 = await generateSheetBatch(activeProvider, ai, sharedParams, 1, 3);
       sendEvent('batch1', {
         classNumber,
         className,
@@ -422,21 +626,28 @@ Pages to generate right now:
         pages: batch1.pages,
         refreshCount: sharedParams.refreshNumber,
         variationSeed: sharedParams.variationSeed,
+        provider: activeProvider,
       });
 
-      const batch2 = await generateSheetBatch(ai, sharedParams, 3, 6);
+      const batch2 = await generateSheetBatch(activeProvider, ai, sharedParams, 4, 10);
       sendEvent('batch2', { pages: batch2.pages });
 
-      const batch3 = await generateSheetBatch(ai, sharedParams, 7, 10);
-      sendEvent('batch2', { pages: batch3.pages });
-
-      sendEvent('complete', { ok: true });
+      sendEvent('complete', { ok: true, provider: activeProvider });
       res.end();
     } catch (err) {
       const { message } = formatErrorStatus(err);
       sendEvent('error', { error: message });
       res.end();
     }
+  }
+
+  // 2a. Stream 10-page Core Topic Study Sheet progressively (ChatGPT dedicated + unified stream)
+  app.post('/api/curriculum/chatgpt-sheet-stream', async (req, res) => {
+    await handleSheetStream(req, res, 'chatgpt');
+  });
+
+  app.post('/api/curriculum/sheet-stream', async (req, res) => {
+    await handleSheetStream(req, res, 'auto');
   });
 
   // 2b. Non-streaming 10-page Core Topic Study Sheet endpoint
@@ -456,6 +667,7 @@ Pages to generate right now:
         coreSubtopics = [],
         refreshNumber = 0,
         variationSeed = Date.now().toString(36),
+        provider: requestedProvider,
       } = req.body ?? {};
 
       if (!className || !topicTitle) {
@@ -463,7 +675,10 @@ Pages to generate right now:
         return;
       }
 
-      const ai = getGeminiClient();
+      const activeProvider = resolveProvider(
+        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
+      );
+      const ai = activeProvider === 'gemini' ? getGeminiClient() : null;
       const todayDate = new Date().toISOString().slice(0, 10);
       const sharedParams = {
         className,
@@ -479,8 +694,8 @@ Pages to generate right now:
         variationSeed: String(variationSeed),
       };
 
-      const batch1 = await generateSheetBatch(ai, sharedParams, 1, 5);
-      const batch2 = await generateSheetBatch(ai, sharedParams, 6, 10);
+      const batch1 = await generateSheetBatch(activeProvider, ai, sharedParams, 1, 5);
+      const batch2 = await generateSheetBatch(activeProvider, ai, sharedParams, 6, 10);
 
       res.json({
         classNumber,
@@ -493,6 +708,7 @@ Pages to generate right now:
         pages: [...batch1.pages, ...batch2.pages],
         refreshCount: sharedParams.refreshNumber,
         variationSeed: sharedParams.variationSeed,
+        provider: activeProvider,
       });
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
@@ -504,13 +720,13 @@ Pages to generate right now:
   app.post('/api/curriculum/questions', async (req, res) => {
     try {
       const {
-        classNumber,
         className,
         thinkingCapability,
         questionFramingStyle,
         topicTitle,
         questionLimit,
         pages,
+        provider: requestedProvider,
       } = req.body ?? {};
 
       const limit = Math.max(3, Math.min(30, Number(questionLimit) || 10));
@@ -519,7 +735,9 @@ Pages to generate right now:
         return;
       }
 
-      const ai = getGeminiClient();
+      const activeProvider = resolveProvider(
+        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
+      );
 
       const sheetDigest = pages
         .map(
@@ -550,64 +768,93 @@ CRITICAL RULES:
 STUDY SHEET CONTENT:
 ${sheetDigest}`;
 
-      const response = await withRetry((model) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: {
-              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
-            },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                questions: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      questionNumber: { type: Type.INTEGER },
-                      subtopic: { type: Type.STRING },
-                      sheetPageRef: { type: Type.INTEGER },
-                      thinkingSkill: { type: Type.STRING },
-                      prompt: { type: Type.STRING },
-                      options: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
+      let rawJsonText = '';
+      if (activeProvider === 'chatgpt') {
+        const jsonContract = `Return ONLY valid JSON:
+{
+  "questions": [
+    {
+      "questionNumber": 1,
+      "subtopic": "string",
+      "sheetPageRef": 1,
+      "thinkingSkill": "string",
+      "prompt": "string",
+      "options": ["opt1", "opt2", "opt3", "opt4"],
+      "correctIndex": 0,
+      "explanation": "string",
+      "solutionSteps": ["step 1", "step 2"],
+      "hint": "string",
+      "speedTip": "string"
+    }
+  ]
+}
+Ensure "questions" has EXACTLY ${limit} items.`;
+        rawJsonText = await callOpenAIChatJson(
+          'You are an expert mathematics examiner generating verified 4-option MCQ quizzes in strict JSON.',
+          `${prompt}\n\n${jsonContract}`
+        );
+      } else {
+        const ai = getGeminiClient();
+        const response = await withRetry((model) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              thinkingConfig: {
+                thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+              },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  questions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        questionNumber: { type: Type.INTEGER },
+                        subtopic: { type: Type.STRING },
+                        sheetPageRef: { type: Type.INTEGER },
+                        thinkingSkill: { type: Type.STRING },
+                        prompt: { type: Type.STRING },
+                        options: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        correctIndex: { type: Type.INTEGER },
+                        explanation: { type: Type.STRING },
+                        solutionSteps: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        hint: { type: Type.STRING },
+                        speedTip: { type: Type.STRING },
                       },
-                      correctIndex: { type: Type.INTEGER },
-                      explanation: { type: Type.STRING },
-                      solutionSteps: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
-                      },
-                      hint: { type: Type.STRING },
-                      speedTip: { type: Type.STRING },
+                      required: [
+                        'questionNumber',
+                        'subtopic',
+                        'sheetPageRef',
+                        'thinkingSkill',
+                        'prompt',
+                        'options',
+                        'correctIndex',
+                        'explanation',
+                        'solutionSteps',
+                        'hint',
+                        'speedTip',
+                      ],
                     },
-                    required: [
-                      'questionNumber',
-                      'subtopic',
-                      'sheetPageRef',
-                      'thinkingSkill',
-                      'prompt',
-                      'options',
-                      'correctIndex',
-                      'explanation',
-                      'solutionSteps',
-                      'hint',
-                      'speedTip',
-                    ],
                   },
                 },
+                required: ['questions'],
               },
-              required: ['questions'],
             },
-          },
-        })
-      );
+          })
+        );
+        rawJsonText = response.text ?? '';
+      }
 
-      const parsed = extractJsonObject(response.text ?? '') as {
+      const parsed = extractJsonObject(rawJsonText) as {
         questions?: Array<{
           questionNumber?: number;
           subtopic?: string;
@@ -677,6 +924,7 @@ ${sheetDigest}`;
         precisionPercent,
         avgTimeSeconds,
         attempts,
+        provider: requestedProvider,
       } = req.body ?? {};
 
       if (!className || !topicTitle || !Array.isArray(attempts)) {
@@ -684,7 +932,9 @@ ${sheetDigest}`;
         return;
       }
 
-      const ai = getGeminiClient();
+      const activeProvider = resolveProvider(
+        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
+      );
 
       const attemptDigest = attempts
         .map(
@@ -717,45 +967,64 @@ Provide targeted, encouraging, and mathematically actionable coaching:
 5. "focusReason": 1-2 sentences explaining why focusing on that subtopic will directly improve their solving speed and precision.
 6. "recommendedSheetPage": The exact study sheet page number (integer 1-10) most relevant to that focus subtopic.`;
 
-      const response = await withRetry((model) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: {
-              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
-            },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                overallFeedback: { type: Type.STRING },
-                hints: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                speedTips: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                focusSubtopic: { type: Type.STRING },
-                focusReason: { type: Type.STRING },
-                recommendedSheetPage: { type: Type.INTEGER },
+      let rawJsonText = '';
+      if (activeProvider === 'chatgpt') {
+        const jsonContract = `Return ONLY valid JSON:
+{
+  "overallFeedback": "string",
+  "hints": ["string", "string", "string"],
+  "speedTips": ["string", "string", "string"],
+  "focusSubtopic": "string",
+  "focusReason": "string",
+  "recommendedSheetPage": 1
+}`;
+        rawJsonText = await callOpenAIChatJson(
+          'You are an encouraging, precise mathematics tutor analyzing quiz telemetry in strict JSON.',
+          `${prompt}\n\n${jsonContract}`
+        );
+      } else {
+        const ai = getGeminiClient();
+        const response = await withRetry((model) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              thinkingConfig: {
+                thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
               },
-              required: [
-                'overallFeedback',
-                'hints',
-                'speedTips',
-                'focusSubtopic',
-                'focusReason',
-                'recommendedSheetPage',
-              ],
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  overallFeedback: { type: Type.STRING },
+                  hints: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  speedTips: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  focusSubtopic: { type: Type.STRING },
+                  focusReason: { type: Type.STRING },
+                  recommendedSheetPage: { type: Type.INTEGER },
+                },
+                required: [
+                  'overallFeedback',
+                  'hints',
+                  'speedTips',
+                  'focusSubtopic',
+                  'focusReason',
+                  'recommendedSheetPage',
+                ],
+              },
             },
-          },
-        })
-      );
+          })
+        );
+        rawJsonText = response.text ?? '';
+      }
 
-      const parsed = extractJsonObject(response.text ?? '') as Record<string, unknown>;
+      const parsed = extractJsonObject(rawJsonText) as Record<string, unknown>;
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
@@ -766,7 +1035,7 @@ Provide targeted, encouraging, and mathematically actionable coaching:
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

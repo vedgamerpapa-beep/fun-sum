@@ -10,6 +10,7 @@ const NAV_ITEMS: { id: AppSection; label: string }[] = [
   { id: 'practice', label: 'Practice' },
   { id: 'worksheet', label: 'Worksheet' },
   { id: 'classes', label: 'Class Study' },
+  { id: 'records', label: 'Chapter Records' },
   { id: 'guide', label: 'Step Guide' },
   { id: 'history', label: 'Session Log' },
 ];
@@ -28,7 +29,7 @@ export function Header({ activeSection, onSelectSection, onGenerateNewSet }: Hea
 
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-7 text-sm font-medium"
+          className="hidden md:flex items-center gap-6 text-sm font-medium"
         >
           {NAV_ITEMS.map((item) => {
             const isActive = activeSection === item.id;
@@ -68,7 +69,7 @@ export function Header({ activeSection, onSelectSection, onGenerateNewSet }: Hea
 
       <nav
         aria-label="Mobile navigation"
-        className="flex md:hidden items-center justify-between border-t border-slate-100 px-4 py-2 text-xs font-medium"
+        className="flex md:hidden items-center gap-1.5 overflow-x-auto border-t border-slate-100 px-4 py-2 text-xs font-medium"
       >
         {NAV_ITEMS.map((item, index) => {
           const isActive = activeSection === item.id;

@@ -4,11 +4,12 @@ export type DifficultyPreset = 'early' | 'primary' | 'intermediate' | 'challenge
 
 export type PresentationStyle = 'horizontal' | 'vertical';
 
-export type AppSection = 'practice' | 'worksheet' | 'classes' | 'guide' | 'history';
+export type AppSection = 'practice' | 'worksheet' | 'classes' | 'records' | 'guide' | 'history';
 
 export interface GeneratorConfig {
   operations: OperationType[];
   preset: DifficultyPreset;
+  classLevel: number | null; // 1..12 for grade-based difficulty, or null for general preset/custom
   minNumber: number;
   maxNumber: number;
   count: number;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ClassStudyStage } from './components/ClassStudyStage';
+import { ChapterRecordsStage } from './components/ChapterRecordsStage';
+import { ClassChapterTarget, ClassStudyStage } from './components/ClassStudyStage';
 import { ConfigPanel } from './components/ConfigPanel';
 import { Header } from './components/Header';
 import { PracticeStage } from './components/PracticeStage';
@@ -8,13 +9,14 @@ import { SharedReportView } from './components/SharedReportView';
 import { StepGuideStage } from './components/StepGuideStage';
 import { decodeSharedPayload } from './components/TestSummaryStage';
 import { WorksheetStage } from './components/WorksheetStage';
-import { SharedTestPayload } from './types/curriculum';
+import { CurriculumBoard, SharedTestPayload } from './types/curriculum';
 import { AppSection, GeneratorConfig, MathSum, SessionSummary } from './types/math';
 import { generateSumsBatch } from './utils/mathGenerator';
 
 const DEFAULT_CONFIG: GeneratorConfig = {
   operations: ['add', 'sub'],
   preset: 'primary',
+  classLevel: null,
   minNumber: 2,
   maxNumber: 50,
   count: 10,
@@ -31,6 +33,8 @@ export default function App() {
   const [config, setConfig] = useState<GeneratorConfig>(DEFAULT_CONFIG);
   const [sums, setSums] = useState<MathSum[]>(() => generateSumsBatch(DEFAULT_CONFIG));
   const [activeSection, setActiveSection] = useState<AppSection>('practice');
+  const [recordsRefreshTick, setRecordsRefreshTick] = useState<number>(0);
+  const [classChapterTarget, setClassChapterTarget] = useState<ClassChapterTarget | null>(null);
   const [sharedReport, setSharedReport] = useState<SharedTestPayload | null>(() => {
     const hash = window.location.hash;
     if (hash.startsWith('#report=')) {
@@ -73,6 +77,7 @@ export default function App() {
 
   const handleConfigChange = (next: GeneratorConfig) => {
     const generatorFieldsChanged =
+      next.classLevel !== config.classLevel ||
       next.minNumber !== config.minNumber ||
       next.maxNumber !== config.maxNumber ||
       next.count !== config.count ||
@@ -99,7 +104,11 @@ export default function App() {
   const handleHeaderNewSet = () => {
     setSharedReport(null);
     regenerateWithConfig(config);
-    if (activeSection === 'history' || activeSection === 'classes') {
+    if (
+      activeSection === 'history' ||
+      activeSection === 'classes' ||
+      activeSection === 'records'
+    ) {
       setActiveSection('practice');
     }
   };
@@ -117,7 +126,24 @@ export default function App() {
     setActiveSection(section);
   };
 
-  const showConfigSidebar = activeSection !== 'classes';
+  const handleOpenClassChapter = (
+    classNumber: number,
+    board: CurriculumBoard,
+    topicId?: string,
+    topicTitle?: string
+  ) => {
+    setClassChapterTarget({
+      classNumber,
+      board,
+      topicId,
+      topicTitle,
+      nonce: Date.now(),
+    });
+    setSharedReport(null);
+    setActiveSection('classes');
+  };
+
+  const showConfigSidebar = activeSection !== 'classes' && activeSection !== 'records';
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -141,12 +167,16 @@ export default function App() {
                 <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
                   {activeSection === 'classes'
                     ? 'Class Curriculum & Study Sheets'
-                    : 'Maths Sums Generator'}
+                    : activeSection === 'records'
+                      ? 'Chapter Records & 10-Marker Marks'
+                      : 'Maths Sums Generator'}
                 </h1>
                 <p className="mt-1 text-sm text-slate-600">
                   {activeSection === 'classes'
                     ? 'Pick your class, read its 10-page core topic sheet updated daily, and test your speed.'
-                    : 'Practice arithmetic interactively with worked steps or print clean classroom worksheets.'}
+                    : activeSection === 'records'
+                      ? 'Overview of past chapters studied so far and marks obtained in each end-of-chapter 10-marker test.'
+                      : 'Practice arithmetic interactively with worked steps or print clean classroom worksheets.'}
                 </p>
               </div>
 
@@ -184,11 +214,33 @@ export default function App() {
                 >
                   Class Study
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSection('records')}
+                  className={`min-h-[36px] rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 ${
+                    activeSection === 'records'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Chapter Records
+                </button>
               </div>
             </div>
 
             {activeSection === 'classes' ? (
-              <ClassStudyStage onRecordSession={handleCompleteSession} />
+              <ClassStudyStage
+                onRecordSession={handleCompleteSession}
+                initialSelection={classChapterTarget}
+                onNavigateToRecords={() => handleSelectSection('records')}
+                onRecordsUpdated={() => setRecordsRefreshTick((t) => t + 1)}
+              />
+            ) : activeSection === 'records' ? (
+              <ChapterRecordsStage
+                refreshTrigger={recordsRefreshTick}
+                onOpenClassChapter={handleOpenClassChapter}
+                onGoToClassStudy={() => handleSelectSection('classes')}
+              />
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <div className="lg:col-span-8 min-w-0">
@@ -206,6 +258,7 @@ export default function App() {
                     <WorksheetStage
                       sums={sums}
                       config={config}
+                      onConfigChange={handleConfigChange}
                       onRegenerate={() => regenerateWithConfig(config)}
                     />
                   )}

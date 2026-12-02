@@ -289,6 +289,12 @@ export function PracticeStage({
       {/* Clean Unboxed Metadata Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
         <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
+          {config.classLevel !== null && (
+            <>
+              <span className="text-blue-700 font-semibold">Class {config.classLevel}</span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
           <span className="text-slate-800 font-semibold">
             {formatOperationsLabel(config.operations)}
           </span>

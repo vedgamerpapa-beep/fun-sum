@@ -4,7 +4,12 @@ import {
   OperationType,
   PresentationStyle,
 } from '../types/math';
-import { OPERATION_META, PRESET_RANGES } from '../utils/mathGenerator';
+import {
+  applyClassDifficultyToConfig,
+  CLASS_DIFFICULTY_PROFILES,
+  OPERATION_META,
+  PRESET_RANGES,
+} from '../utils/mathGenerator';
 
 interface ConfigPanelProps {
   config: GeneratorConfig;
@@ -19,6 +24,7 @@ const PRESET_KEYS: Exclude<DifficultyPreset, 'custom'>[] = [
   'intermediate',
   'challenge',
 ];
+const CLASS_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const COUNT_OPTIONS = [5, 10, 15, 20, 30, 40];
 const TIMES_TABLES = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -38,10 +44,15 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
     const range = PRESET_RANGES[preset];
     onChange({
       ...config,
+      classLevel: null,
       preset,
       minNumber: range.min,
       maxNumber: range.max,
     });
+  };
+
+  const selectClassDifficulty = (classNum: number | null) => {
+    onChange(applyClassDifficultyToConfig(config, classNum));
   };
 
   const handleMinChange = (value: number) => {
@@ -64,6 +75,8 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
 
   const showTimesTableFocus =
     config.operations.includes('mul') || config.operations.includes('div');
+  const activeClassProfile =
+    config.classLevel !== null ? CLASS_DIFFICULTY_PROFILES[config.classLevel] : null;
 
   return (
     <aside
@@ -73,7 +86,7 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
       <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Generator Settings</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Customize operations, range, and layout</p>
+          <p className="text-xs text-slate-500 mt-0.5">Customize class difficulty, range, and layout</p>
         </div>
         <button
           type="button"
@@ -133,7 +146,7 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
         </div>
         <div className="grid grid-cols-2 gap-2">
           {PRESET_KEYS.map((key) => {
-            const isActive = config.preset === key;
+            const isActive = config.classLevel === null && config.preset === key;
             const borderOverride = key === 'primary' ? 'border-[#fc1515]' : '';
             const bgOverride = key === 'challenge' ? 'bg-[#ffffff]' : '';
             return (
@@ -153,6 +166,76 @@ export function ConfigPanel({ config, onChange, onRegenerate }: ConfigPanelProps
           })}
         </div>
       </div>
+
+      {/* Grade / Class Difficulty Selector (1 to 12) */}
+      <section
+        aria-label="Class difficulty selector"
+        className="mt-5 pt-5 border-t border-slate-200"
+      >
+        <div className="flex items-baseline justify-between gap-2 mb-2">
+          <label htmlFor="class-difficulty-select" className="text-sm font-semibold text-slate-800">
+            Class Difficulty (1–12)
+          </label>
+          {config.classLevel !== null && (
+            <button
+              type="button"
+              onClick={() => selectClassDifficulty(null)}
+              className="text-xs font-semibold text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0"
+            >
+              Clear Class
+            </button>
+          )}
+        </div>
+
+        <select
+          id="class-difficulty-select"
+          value={config.classLevel ?? ''}
+          onChange={(e) =>
+            selectClassDifficulty(e.target.value === '' ? null : Number(e.target.value))
+          }
+          className="mb-2.5 w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+        >
+          <option value="">General Preset (No Specific Class)</option>
+          {CLASS_NUMBERS.map((num) => {
+            const p = CLASS_DIFFICULTY_PROFILES[num];
+            return (
+              <option key={num} value={num}>
+                Class {num} ({p.stage}) — {p.description}
+              </option>
+            );
+          })}
+        </select>
+
+        <div className="grid grid-cols-6 gap-1.5">
+          {CLASS_NUMBERS.map((num) => {
+            const isSelected = config.classLevel === num;
+            return (
+              <button
+                key={num}
+                type="button"
+                onClick={() => selectClassDifficulty(num)}
+                title={`Class ${num}: ${CLASS_DIFFICULTY_PROFILES[num].description}`}
+                className={`min-h-[36px] rounded-md border text-xs font-mono font-semibold tabular-nums transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  isSelected
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                C{num}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeClassProfile && (
+          <p className="mt-2 text-xs text-slate-600 leading-snug">
+            <strong className="text-slate-900">
+              {activeClassProfile.label} · {activeClassProfile.stage}:
+            </strong>{' '}
+            {activeClassProfile.description}
+          </p>
+        )}
+      </section>
 
       {/* Explicit Number Range Sliders */}
       <div className="mt-5 pt-5 border-t border-slate-200 space-y-4">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,10 +13,13 @@ import {
   CURRICULUM_BOARDS,
 } from '../data/classCurriculum';
 import {
+  ChapterTestRecord,
+  ClassProfile,
   CurriculumBoard,
   CurriculumTopic,
   McqAttempt,
   McqQuestion,
+  SheetAiProvider,
   StudyPage,
   StudySheet,
   SyncedClassTopics,
@@ -24,20 +27,49 @@ import {
   TopicRefreshQuota,
 } from '../types/curriculum';
 import { SessionSummary } from '../types/math';
+import {
+  computeWeakestSubtopic,
+  saveChapterRecord,
+  updateChapterRecordCoaching,
+} from '../utils/chapterRecords';
 import { StudySheetReader } from './StudySheetReader';
 import { TestSummaryStage } from './TestSummaryStage';
 import { TopicQuizStage } from './TopicQuizStage';
 
+export interface ClassChapterTarget {
+  classNumber: number;
+  board: CurriculumBoard;
+  topicId?: string;
+  topicTitle?: string;
+  nonce: number;
+}
+
 interface ClassStudyStageProps {
   onRecordSession: (summary: SessionSummary) => void;
+  initialSelection?: ClassChapterTarget | null;
+  onNavigateToRecords?: () => void;
+  onRecordsUpdated?: () => void;
 }
 
 type StudyPhase = 'browse' | 'sheet' | 'quiz' | 'summary';
 
 const MAX_MONTHLY_REFRESHES = 3;
-const TOPIC_CACHE_PREFIX = 'sumcraft_class_topics_v1_';
+const TOPIC_CACHE_PREFIX = 'sumcraft_class_topics_v2_';
 const SHEET_CACHE_PREFIX = 'sumcraft_study_sheet_v2_';
 const REFRESH_QUOTA_KEY = 'sumcraft_topic_refresh_quota_v1';
+const AI_PROVIDER_KEY = 'sumcraft_ai_provider_v1';
+
+function readStoredProvider(): SheetAiProvider {
+  try {
+    const saved = window.localStorage.getItem(AI_PROVIDER_KEY);
+    if (saved === 'gemini' || saved === 'chatgpt') {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'chatgpt';
+}
 
 function getTodayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
@@ -103,11 +135,53 @@ function incrementTopicQuota(classNumber: number, topicId: string): TopicRefresh
   return updated;
 }
 
-export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
+export function ClassStudyStage({
+  onRecordSession,
+  initialSelection,
+  onNavigateToRecords,
+  onRecordsUpdated,
+}: ClassStudyStageProps) {
   const [selectedClassNum, setSelectedClassNum] = useState<number>(6);
   const [board, setBoard] = useState<CurriculumBoard>('NCERT / CBSE');
   const [questionLimit, setQuestionLimit] = useState<number>(10);
+  const [aiProvider, setAiProvider] = useState<SheetAiProvider>(readStoredProvider);
+  const aiProviderRef = useRef<SheetAiProvider>(aiProvider);
+  const [providerStatus, setProviderStatus] = useState<{
+    chatgptConfigured: boolean;
+    geminiConfigured: boolean;
+    openAiModel: string;
+  } | null>(null);
   const [phase, setPhase] = useState<StudyPhase>('browse');
+  const activeRecordIdRef = useRef<string | null>(null);
+
+  const handleSelectProvider = (next: SheetAiProvider) => {
+    setAiProvider(next);
+    aiProviderRef.current = next;
+    setSheetError(null);
+    setRefreshError(null);
+    try {
+      window.localStorage.setItem(AI_PROVIDER_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/curriculum/providers')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) {
+          setProviderStatus(data);
+        }
+      })
+      .catch(() => {
+        // ignore provider probe error
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Synced topics state
   const [syncedData, setSyncedData] = useState<SyncedClassTopics | null>(null);
@@ -125,6 +199,7 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [quotaVersion, setQuotaVersion] = useState<number>(0);
+  const sheetAbortRef = useRef<AbortController | null>(null);
 
   // Quiz state
   const [questions, setQuestions] = useState<McqQuestion[]>([]);
@@ -141,6 +216,79 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
   const selectedClass =
     CLASS_PROFILES.find((c) => c.classNumber === selectedClassNum) ?? CLASS_PROFILES[5];
   const todayDate = getTodayIsoDate();
+
+  // Apply external jump target from Chapter Records
+  useEffect(() => {
+    if (!initialSelection) return;
+    const targetClass =
+      CLASS_PROFILES.find((c) => c.classNumber === initialSelection.classNumber) ??
+      CLASS_PROFILES[5];
+    const targetBoard = initialSelection.board;
+
+    setSelectedClassNum(targetClass.classNumber);
+    setBoard(targetBoard);
+    setPhase('browse');
+    setSheetError(null);
+    setRefreshError(null);
+    setQuizError(null);
+
+    if (initialSelection.topicId) {
+      const targetTopics = BASELINE_TOPICS_BY_CLASS[targetClass.classNumber] ?? [];
+      const matched = targetTopics.find((t) => t.id === initialSelection.topicId);
+      const cacheKey = `${SHEET_CACHE_PREFIX}${targetBoard}_c${targetClass.classNumber}_${initialSelection.topicId}`;
+      try {
+        const cached = window.localStorage.getItem(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached) as StudySheet;
+          if (parsed.pages?.length >= 5) {
+            const fallbackTopic: CurriculumTopic = matched ?? {
+              id: initialSelection.topicId,
+              title: parsed.topicTitle,
+              subtitle: parsed.summaryOverview || 'Synced chapter topic',
+              thinkingFocus: targetClass.thinkingCapability,
+              coreSubtopics: [],
+              bookUpdateNote: '',
+              isUpdatedToday: true,
+              difficultyBand: targetClass.stage,
+              recommendedQuestionLimit: 10,
+            };
+            setActiveTopic(fallbackTopic);
+            setStudySheet(parsed);
+            setSheetInitialPage(1);
+            setIsLoadingMorePages(false);
+            setPhase('sheet');
+            return;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+
+      const targetTopic: CurriculumTopic | undefined =
+        matched ??
+        (initialSelection.topicTitle
+          ? {
+              id: initialSelection.topicId,
+              title: initialSelection.topicTitle,
+              subtitle: `Core concepts and 10-marker practice for ${initialSelection.topicTitle}`,
+              thinkingFocus: targetClass.thinkingCapability,
+              coreSubtopics: [initialSelection.topicTitle],
+              bookUpdateNote: `Aligned with ${targetBoard} ${targetClass.name} syllabus.`,
+              isUpdatedToday: false,
+              difficultyBand: targetClass.stage,
+              recommendedQuestionLimit: 10,
+            }
+          : undefined);
+
+      if (targetTopic) {
+        void handleOpenTopicSheet(targetTopic, false, {
+          classProfile: targetClass,
+          board: targetBoard,
+        });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSelection]);
 
   // Load cached daily sync for (board, classNumber, todayDate) if already synced today
   useEffect(() => {
@@ -187,7 +335,7 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
           questionFramingStyle: selectedClass.questionFramingStyle,
           board,
           todayDate,
-          baselineTopics: baseline.map((t) => ({ id: t.id, title: t.title })),
+          baselineTopics: baseline,
         }),
       });
       const data = await res.json();
@@ -212,20 +360,38 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
 
   const streamGenerateSheet = async (
     topic: CurriculumTopic,
-    refreshNumber: number
+    refreshNumber: number,
+    targetOverride?: {
+      classProfile: ClassProfile;
+      board: CurriculumBoard;
+      provider?: SheetAiProvider;
+    }
   ): Promise<StudySheet> => {
+    const activeClass = targetOverride?.classProfile ?? selectedClass;
+    const activeBoard = targetOverride?.board ?? board;
+    const activeProvider = targetOverride?.provider ?? aiProviderRef.current;
+    const providerLabel = activeProvider === 'chatgpt' ? 'ChatGPT' : 'Gemini AI';
+    const endpoint =
+      activeProvider === 'chatgpt'
+        ? '/api/curriculum/chatgpt-sheet-stream'
+        : '/api/curriculum/sheet-stream';
     const variationSeed = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    setSheetProgressText('Writing Pages 1–5 with AI...');
+    setSheetProgressText(`Connecting to ${providerLabel} sheet stream (Pages 1–3)...`);
 
-    const res = await fetch('/api/curriculum/sheet-stream', {
+    sheetAbortRef.current?.abort();
+    const controller = new AbortController();
+    sheetAbortRef.current = controller;
+
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
-        classNumber: selectedClass.classNumber,
-        className: selectedClass.name,
-        thinkingCapability: selectedClass.thinkingCapability,
-        questionFramingStyle: selectedClass.questionFramingStyle,
-        board,
+        classNumber: activeClass.classNumber,
+        className: activeClass.name,
+        thinkingCapability: activeClass.thinkingCapability,
+        questionFramingStyle: activeClass.questionFramingStyle,
+        board: activeBoard,
         topicId: topic.id,
         topicTitle: topic.title,
         topicSubtitle: topic.subtitle,
@@ -234,12 +400,15 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
         coreSubtopics: topic.coreSubtopics,
         refreshNumber,
         variationSeed,
+        provider: activeProvider,
       }),
     });
 
     if (!res.ok || !res.body) {
-      const errBody = await res.json().catch(() => ({ error: 'Failed to connect to AI sheet stream.' }));
-      throw new Error(errBody.error || 'Failed to generate AI study sheet.');
+      const errBody = await res
+        .json()
+        .catch(() => ({ error: `Failed to connect to ${providerLabel} sheet stream.` }));
+      throw new Error(errBody.error || `Failed to generate ${providerLabel} study sheet.`);
     }
 
     const reader = res.body.getReader();
@@ -341,9 +510,10 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
     const finalSheet = accumulatedSheet as StudySheet;
     try {
       window.localStorage.setItem(
-        getSheetCacheKey(selectedClass.classNumber, topic.id),
+        `${SHEET_CACHE_PREFIX}${activeBoard}_c${activeClass.classNumber}_${topic.id}`,
         JSON.stringify(finalSheet)
       );
+      onRecordsUpdated?.();
     } catch {
       // ignore storage quota
     }
@@ -351,14 +521,26 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
     return finalSheet;
   };
 
-  const handleOpenTopicSheet = async (topic: CurriculumTopic, forceRefresh = false) => {
+  const handleOpenTopicSheet = async (
+    topic: CurriculumTopic,
+    forceRefresh = false,
+    targetOverride?: {
+      classProfile: ClassProfile;
+      board: CurriculumBoard;
+      provider?: SheetAiProvider;
+    }
+  ) => {
+    const activeClass = targetOverride?.classProfile ?? selectedClass;
+    const activeBoard = targetOverride?.board ?? board;
+    const activeProvider = targetOverride?.provider ?? aiProviderRef.current;
+
     setActiveTopic(topic);
     setSheetError(null);
     setRefreshError(null);
     setQuizError(null);
     setSheetInitialPage(1);
 
-    const cacheKey = getSheetCacheKey(selectedClass.classNumber, topic.id);
+    const cacheKey = `${SHEET_CACHE_PREFIX}${activeBoard}_c${activeClass.classNumber}_${topic.id}`;
 
     if (!forceRefresh) {
       try {
@@ -378,10 +560,10 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
     }
 
     if (forceRefresh) {
-      const quota = getTopicQuota(selectedClass.classNumber, topic.id);
+      const quota = getTopicQuota(activeClass.classNumber, topic.id);
       if (quota.used >= quota.max) {
         setRefreshError(
-          `Monthly refresh limit reached (0 of ${quota.max} refreshes left for ${topic.title} in ${selectedClass.name} this month).`
+          `Monthly refresh limit reached (0 of ${quota.max} refreshes left for ${topic.title} in ${activeClass.name} this month).`
         );
         return;
       }
@@ -391,16 +573,23 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
     }
 
     try {
-      const currentQuota = getTopicQuota(selectedClass.classNumber, topic.id);
+      const currentQuota = getTopicQuota(activeClass.classNumber, topic.id);
       const nextRefreshNumber = forceRefresh ? currentQuota.used + 1 : 0;
 
-      await streamGenerateSheet(topic, nextRefreshNumber);
+      await streamGenerateSheet(topic, nextRefreshNumber, {
+        classProfile: activeClass,
+        board: activeBoard,
+        provider: activeProvider,
+      });
 
       if (forceRefresh) {
-        incrementTopicQuota(selectedClass.classNumber, topic.id);
+        incrementTopicQuota(activeClass.classNumber, topic.id);
         setQuotaVersion((v) => v + 1);
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       const msg =
         err instanceof Error ? err.message : 'Failed to generate AI study sheet.';
       if (forceRefresh) {
@@ -432,6 +621,7 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
           topicTitle: studySheet.topicTitle,
           questionLimit,
           pages: studySheet.pages,
+          provider: studySheet.provider ?? aiProviderRef.current,
         }),
       });
       const data = await res.json();
@@ -456,7 +646,8 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
 
   const requestCoachingAnalysis = async (
     completedAttempts: McqAttempt[],
-    durationMs: number
+    durationMs: number,
+    recordId?: string | null
   ) => {
     if (!studySheet) return;
     setIsLoadingCoaching(true);
@@ -490,13 +681,23 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
             timeMs: a.timeMs,
             prompt: a.prompt,
           })),
+          provider: studySheet.provider ?? aiProviderRef.current,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Could not generate performance coaching.');
       }
-      setCoaching(data as TestCoachingReport);
+      const report = data as TestCoachingReport;
+      setCoaching(report);
+      if (recordId) {
+        updateChapterRecordCoaching(
+          recordId,
+          report.focusSubtopic,
+          report.overallFeedback
+        );
+        onRecordsUpdated?.();
+      }
     } catch (err) {
       setCoachingError(
         err instanceof Error ? err.message : 'Failed to analyze quiz results.'
@@ -515,17 +716,55 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
     const correctCount = completedAttempts.filter((a) => a.isCorrect).length;
     const precisionPercent =
       totalAttempted > 0 ? Math.round((correctCount / totalAttempted) * 100) : 0;
+    const avgTimeMs = totalAttempted > 0 ? Math.round(durationMs / totalAttempted) : 0;
+    const avgTimeSeconds = Number((avgTimeMs / 1000).toFixed(1));
+    const topicTitle = studySheet?.topicTitle ?? activeTopic?.title ?? 'Topic Quiz';
+    const topicId = studySheet?.topicId ?? activeTopic?.id ?? `c${selectedClass.classNumber}-topic`;
+    const recordId = `class-quiz-${Date.now()}`;
+    activeRecordIdRef.current = recordId;
+
+    const now = new Date();
+    const completedAtLabel = `${now.toLocaleDateString([], {
+      month: 'short',
+      day: 'numeric',
+    })} · ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+    const chapterRecord: ChapterTestRecord = {
+      id: recordId,
+      completedAtIso: now.toISOString(),
+      completedAtLabel,
+      classNumber: selectedClass.classNumber,
+      className: selectedClass.name,
+      board,
+      topicId,
+      topicTitle,
+      marksObtained: correctCount,
+      totalMarks: totalAttempted,
+      marksOutOfTen:
+        totalAttempted === 10
+          ? correctCount
+          : Number(((correctCount / Math.max(1, totalAttempted)) * 10).toFixed(1)),
+      isTenMarkerTest: totalAttempted === 10,
+      precisionPercent,
+      totalTimeMs: durationMs,
+      avgTimeSeconds,
+      focusSubtopic: computeWeakestSubtopic(completedAttempts, topicTitle),
+      attempts: completedAttempts,
+    };
+
+    saveChapterRecord(chapterRecord);
+    onRecordsUpdated?.();
 
     onRecordSession({
-      id: `class-quiz-${Date.now()}`,
-      completedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      operationsLabel: `${selectedClass.name}: ${studySheet?.topicTitle ?? 'Topic Quiz'}`,
+      id: recordId,
+      completedAt: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      operationsLabel: `${selectedClass.name}: ${topicTitle}`,
       rangeLabel: board,
       totalSums: totalAttempted,
       correctCount,
       accuracyPercent: precisionPercent,
       totalTimeMs: durationMs,
-      avgTimeMs: totalAttempted > 0 ? Math.round(durationMs / totalAttempted) : 0,
+      avgTimeMs,
       attempts: completedAttempts.map((a) => ({
         sumId: a.questionId,
         expression: a.prompt,
@@ -537,7 +776,7 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
       })),
     });
 
-    void requestCoachingAnalysis(completedAttempts, durationMs);
+    void requestCoachingAnalysis(completedAttempts, durationMs, recordId);
   };
 
   const handleReviewSheetPage = (pageNum: number) => {
@@ -554,7 +793,10 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
       >
         <div className="max-w-xl">
           <div className="text-xs font-medium text-slate-500">
-            {selectedClass.name} · {board} · AI Study Material Generator
+            {selectedClass.name} · {board} ·{' '}
+            {aiProvider === 'chatgpt'
+              ? `ChatGPT Sheet Stream (${providerStatus?.openAiModel || 'gpt-4o-mini'})`
+              : 'Gemini AI Sheet Stream'}
           </div>
           <h2 className="mt-2 text-2xl font-bold text-slate-900">
             Preparing 10-Page Study Sheet: {activeTopic.title}
@@ -571,6 +813,7 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
             <button
               type="button"
               onClick={() => {
+                sheetAbortRef.current?.abort();
                 setIsGeneratingSheet(false);
                 setActiveTopic(null);
               }}
@@ -638,10 +881,13 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
         coaching={coaching}
         isLoadingCoaching={isLoadingCoaching}
         coachingError={coachingError}
-        onRetryCoaching={() => requestCoachingAnalysis(attempts, totalTimeMs)}
+        onRetryCoaching={() =>
+          requestCoachingAnalysis(attempts, totalTimeMs, activeRecordIdRef.current)
+        }
         onReviewSheetPage={handleReviewSheetPage}
         onRetakeQuiz={handleStartQuiz}
         onBackToTopics={() => setPhase('browse')}
+        onViewChapterRecords={onNavigateToRecords}
       />
     );
   }
@@ -661,22 +907,58 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <label htmlFor="board-select" className="text-xs font-semibold text-slate-700">
-              Book Standard:
-            </label>
-            <select
-              id="board-select"
-              value={board}
-              onChange={(e) => setBoard(e.target.value as CurriculumBoard)}
-              className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
-            >
-              {CURRICULUM_BOARDS.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+                Sheet Stream:
+              </span>
+              <div
+                role="group"
+                aria-label="Study sheet stream provider"
+                className="flex items-center gap-1 rounded-lg bg-slate-100 p-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSelectProvider('chatgpt')}
+                  className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    aiProvider === 'chatgpt'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ChatGPT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectProvider('gemini')}
+                  className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    aiProvider === 'gemini'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Gemini
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor="board-select" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+                Book Standard:
+              </label>
+              <select
+                id="board-select"
+                value={board}
+                onChange={(e) => setBoard(e.target.value as CurriculumBoard)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                {CURRICULUM_BOARDS.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -838,9 +1120,26 @@ export function ClassStudyStage({ onRecordSession }: ClassStudyStageProps) {
         {(sheetError || refreshError) && (
           <div
             role="alert"
-            className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
           >
-            {sheetError || refreshError}
+            <span>{sheetError || refreshError}</span>
+            {activeTopic &&
+              (sheetError || refreshError || '').includes('OPENAI_API_KEY') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSelectProvider('gemini');
+                    void handleOpenTopicSheet(activeTopic, Boolean(refreshError), {
+                      classProfile: selectedClass,
+                      board,
+                      provider: 'gemini',
+                    });
+                  }}
+                  className="inline-flex min-h-[32px] items-center rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-800 hover:bg-red-100 whitespace-nowrap shrink-0"
+                >
+                  Use Gemini Stream & Retry
+                </button>
+              )}
           </div>
         )}
 

@@ -104,7 +104,9 @@ export function StudySheetReader({
               <span className="tabular-nums">
                 {isLoadingMorePages
                   ? `Loading pages (${loadedPagesCount}/10 ready)`
-                  : `${loadedPagesCount}-Page AI Study Sheet`}
+                  : sheet.provider === 'chatgpt'
+                    ? `${loadedPagesCount}-Page ChatGPT Sheet Stream`
+                    : `${loadedPagesCount}-Page AI Study Sheet`}
               </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums text-slate-600">
@@ -157,10 +159,10 @@ export function StudySheetReader({
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
               {isGeneratingQuiz
-                ? 'Preparing Quiz...'
+                ? 'Preparing Test...'
                 : isLoadingMorePages
                   ? 'Finishing Pages...'
-                  : `Start ${questionLimit}-Question Test`}
+                  : `Start ${questionLimit}-Marker Test`}
             </button>
           </div>
         </div>
@@ -391,7 +393,7 @@ export function StudySheetReader({
                 className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {currentPageIdx >= loadedPagesCount - 1 && isLoadingMorePages
-                  ? 'Loading Page 6...'
+                  ? 'Loading Remaining Pages...'
                   : 'Next Page'}
                 <ChevronRight className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -403,8 +405,8 @@ export function StudySheetReader({
                 className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-400 whitespace-nowrap shrink-0"
               >
                 {isGeneratingQuiz
-                  ? 'Building Questions...'
-                  : `Take ${questionLimit}-Question Quiz`}
+                  ? 'Building Test...'
+                  : `Take ${questionLimit}-Marker Test`}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             )}

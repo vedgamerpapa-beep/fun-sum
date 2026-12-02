@@ -57,6 +57,8 @@ export interface StudyPage {
   quickCheckNote: string;
 }
 
+export type SheetAiProvider = 'chatgpt' | 'gemini';
+
 export interface StudySheet {
   classNumber: number;
   className: string;
@@ -68,6 +70,7 @@ export interface StudySheet {
   pages: StudyPage[];
   refreshCount?: number;
   variationSeed?: string;
+  provider?: SheetAiProvider;
 }
 
 export interface TopicRefreshQuota {
@@ -132,3 +135,25 @@ export interface SharedTestPayload {
   speedTips: string[];
   hints: string[];
 }
+
+export interface ChapterTestRecord {
+  id: string;
+  completedAtIso: string;
+  completedAtLabel: string;
+  classNumber: number;
+  className: string;
+  board: CurriculumBoard;
+  topicId: string;
+  topicTitle: string;
+  marksObtained: number;
+  totalMarks: number;
+  marksOutOfTen: number;
+  isTenMarkerTest: boolean;
+  precisionPercent: number;
+  totalTimeMs: number;
+  avgTimeSeconds: number;
+  focusSubtopic: string;
+  overallFeedback?: string;
+  attempts: McqAttempt[];
+}
+
