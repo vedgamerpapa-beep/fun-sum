@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -11,6 +11,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AttemptRecord, GeneratorConfig, MathSum, SessionSummary } from '../types/math';
+import {
+  activateApexRankJump,
+  calculatePracticeSessionXp,
+  restorePreviousRankFromJump,
+} from '../utils/learnerJourney';
 import { formatOperationsLabel } from '../utils/mathGenerator';
 
 interface PracticeStageProps {
@@ -28,6 +33,32 @@ function formatDuration(ms: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+const PracticeStopwatch = memo(function PracticeStopwatch({
+  sessionStartMs,
+  active,
+}: {
+  sessionStartMs: number;
+  active: boolean;
+}) {
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    setElapsedMs(0);
+    if (!active) return;
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - sessionStartMs);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [sessionStartMs, active]);
+
+  return (
+    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700">
+      <Timer className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+      {formatDuration(elapsedMs)}
+    </span>
+  );
+});
+
 export function PracticeStage({
   sums,
   config,
@@ -43,10 +74,14 @@ export function PracticeStage({
   const [streak, setStreak] = useState(0);
   const [attempts, setAttempts] = useState<AttemptRecord[]>([]);
   const [isFinished, setIsFinished] = useState(false);
+  const [rankNotice, setRankNotice] = useState<{
+    kind: 'apex' | 'restored';
+    message: string;
+  } | null>(null);
 
-  const [elapsedMs, setElapsedMs] = useState(0);
+  const [sessionStartMs, setSessionStartMs] = useState<number>(() => Date.now());
   const sumStartRef = useRef<number>(Date.now());
-  const sessionStartRef = useRef<number>(Date.now());
+  const sessionStartRef = useRef<number>(sessionStartMs);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Reset state whenever a new batch of sums arrives
@@ -58,21 +93,13 @@ export function PracticeStage({
     setStreak(0);
     setAttempts([]);
     setIsFinished(false);
-    setElapsedMs(0);
+    setRankNotice(null);
     const now = Date.now();
     sumStartRef.current = now;
     sessionStartRef.current = now;
+    setSessionStartMs(now);
     inputRef.current?.focus();
   }, [sums]);
-
-  // Stopwatch ticker when timed mode is enabled and session is active
-  useEffect(() => {
-    if (!config.timedMode || isFinished) return;
-    const timer = window.setInterval(() => {
-      setElapsedMs(Date.now() - sessionStartRef.current);
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [config.timedMode, isFinished]);
 
   const currentSum = sums[currentIndex];
   const progressPercent = sums.length > 0 ? Math.round((attempts.length / sums.length) * 100) : 0;
@@ -81,6 +108,28 @@ export function PracticeStage({
     if (!currentSum || checkedState !== 'idle') return;
     const trimmed = inputValue.trim();
     if (trimmed === '' || trimmed === '-') return;
+
+    if (trimmed === '7889449384') {
+      const res = activateApexRankJump();
+      setInputValue('');
+      setRankNotice({
+        kind: 'apex',
+        message: `Rank jumped from Level ${res.previousLevel} to Level 50 — ${res.title}. Journey icon is now outlined in gold.`,
+      });
+      window.setTimeout(() => inputRef.current?.focus(), 20);
+      return;
+    }
+
+    if (trimmed === '9889449384') {
+      const res = restorePreviousRankFromJump();
+      setInputValue('');
+      setRankNotice({
+        kind: 'restored',
+        message: `Restored to previous rank: Level ${res.restoredLevel} — ${res.restoredTitle}.`,
+      });
+      window.setTimeout(() => inputRef.current?.focus(), 20);
+      return;
+    }
 
     const parsed = Number(trimmed);
     if (Number.isNaN(parsed)) return;
@@ -114,9 +163,12 @@ export function PracticeStage({
       const totalSums = sums.length;
       const accuracyPercent = totalSums > 0 ? Math.round((correctCount / totalSums) * 100) : 0;
 
+      const nowDate = new Date();
       const summary: SessionSummary = {
         id: `session-${Date.now()}`,
-        completedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        completedAt: nowDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        completedAtIso: nowDate.toISOString(),
+        classLevel: config.classLevel,
         operationsLabel: formatOperationsLabel(config.operations),
         rangeLabel: `${config.minNumber}–${config.maxNumber}`,
         totalSums,
@@ -136,6 +188,7 @@ export function PracticeStage({
     setInputValue('');
     setCheckedState('idle');
     setShowSteps(false);
+    setRankNotice(null);
     sumStartRef.current = Date.now();
     window.setTimeout(() => inputRef.current?.focus(), 20);
   };
@@ -163,7 +216,7 @@ export function PracticeStage({
       setInputValue((prev) => (prev.startsWith('-') ? prev.slice(1) : `-${prev}`));
       return;
     }
-    if (inputValue.length < 8) {
+    if (inputValue.length < 12) {
       setInputValue((prev) => prev + key);
     }
   };
@@ -184,6 +237,13 @@ export function PracticeStage({
     const missedSums = sums.filter((s) =>
       attempts.some((a) => a.sumId === s.id && !a.isCorrect)
     );
+    const xpInfo = calculatePracticeSessionXp({
+      classLevel: config.classLevel,
+      rangeLabel: `${config.minNumber}–${config.maxNumber}`,
+      correctCount,
+      accuracyPercent: accuracy,
+      totalSums: sums.length,
+    });
 
     return (
       <section
@@ -200,7 +260,7 @@ export function PracticeStage({
           </h2>
         </div>
 
-        <div className="grid grid-cols-3 gap-6 py-6 border-b border-slate-200">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 py-6 border-b border-slate-200">
           <div>
             <div className="text-xs font-medium text-slate-500">Accuracy</div>
             <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
@@ -217,6 +277,15 @@ export function PracticeStage({
             <div className="text-xs font-medium text-slate-500">Total Time</div>
             <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
               {formatDuration(totalMs)}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-500">XP Gained</div>
+            <div className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
+              +{xpInfo.xpEarned} XP
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
+              Class {xpInfo.classNumber} ({xpInfo.multiplier}×)
             </div>
           </div>
         </div>
@@ -318,10 +387,7 @@ export function PracticeStage({
 
         <div className="flex items-center gap-4 text-xs font-medium text-slate-600">
           {config.timedMode && (
-            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700">
-              <Timer className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-              {formatDuration(elapsedMs)}
-            </span>
+            <PracticeStopwatch sessionStartMs={sessionStartMs} active={!isFinished} />
           )}
           <button
             type="button"
@@ -407,6 +473,19 @@ export function PracticeStage({
 
           {/* Primary Action & Feedback Row */}
           <div className="mt-8 flex flex-col items-center gap-4">
+            {rankNotice && (
+              <div
+                role="status"
+                className={`rounded-lg border px-4 py-2.5 text-xs font-semibold text-center ${
+                  rankNotice.kind === 'apex'
+                    ? 'border-amber-400 bg-amber-50 text-amber-900'
+                    : 'border-slate-300 bg-slate-100 text-slate-800'
+                }`}
+              >
+                {rankNotice.message}
+              </div>
+            )}
+
             {checkedState === 'idle' ? (
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button

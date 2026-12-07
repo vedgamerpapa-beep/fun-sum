@@ -1,8 +1,5 @@
-export type CurriculumBoard =
-  | 'NCERT / CBSE'
-  | 'Common Core (US)'
-  | 'UK National Curriculum'
-  | 'ICSE / Cambridge';
+export type CurriculumBoard = 'NCERT';
+export const FIXED_BOARD: CurriculumBoard = 'NCERT';
 
 export interface ClassProfile {
   classNumber: number;
@@ -57,7 +54,7 @@ export interface StudyPage {
   quickCheckNote: string;
 }
 
-export type SheetAiProvider = 'chatgpt' | 'gemini';
+export type SheetAiProvider = 'gemini';
 
 export interface StudySheet {
   classNumber: number;
@@ -68,16 +65,8 @@ export interface StudySheet {
   generatedDate: string;
   summaryOverview: string;
   pages: StudyPage[];
-  refreshCount?: number;
   variationSeed?: string;
   provider?: SheetAiProvider;
-}
-
-export interface TopicRefreshQuota {
-  used: number;
-  max: number;
-  monthKey: string;
-  lastRefreshedAt: string | null;
 }
 
 export interface McqQuestion {

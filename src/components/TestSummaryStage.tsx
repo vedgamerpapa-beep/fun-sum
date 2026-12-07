@@ -18,8 +18,10 @@ import {
   SharedTestPayload,
   TestCoachingReport,
 } from '../types/curriculum';
+import { calculateChapterTestXp } from '../utils/learnerJourney';
 
 interface TestSummaryStageProps {
+  classNumber?: number;
   classNameLabel: string;
   board: CurriculumBoard;
   topicTitle: string;
@@ -28,6 +30,8 @@ interface TestSummaryStageProps {
   coaching: TestCoachingReport | null;
   isLoadingCoaching: boolean;
   coachingError: string | null;
+  isGeneratingQuiz?: boolean;
+  quizError?: string | null;
   onRetryCoaching: () => void;
   onReviewSheetPage: (pageNumber: number) => void;
   onRetakeQuiz: () => void;
@@ -74,6 +78,7 @@ export function decodeSharedPayload(encoded: string): SharedTestPayload | null {
 }
 
 export function TestSummaryStage({
+  classNumber,
   classNameLabel,
   board,
   topicTitle,
@@ -82,6 +87,8 @@ export function TestSummaryStage({
   coaching,
   isLoadingCoaching,
   coachingError,
+  isGeneratingQuiz = false,
+  quizError = null,
   onRetryCoaching,
   onReviewSheetPage,
   onRetakeQuiz,
@@ -98,6 +105,12 @@ export function TestSummaryStage({
     totalAttempted > 0
       ? Number((attempts.reduce((acc, a) => acc + a.timeMs, 0) / totalAttempted / 1000).toFixed(1))
       : 0;
+  const resolvedClassNum = (() => {
+    if (classNumber && classNumber >= 1 && classNumber <= 12) return classNumber;
+    const match = classNameLabel.match(/(\d+)/);
+    return match ? Math.min(12, Math.max(1, Number(match[1]))) : 6;
+  })();
+  const xpInfo = calculateChapterTestXp(resolvedClassNum, correctCount, totalAttempted);
 
   // Deterministic fallback subtopic calculation while coaching loads
   const subtopicStats = new Map<string, { wrong: number; totalMs: number; count: number; page: number }>();
@@ -133,6 +146,7 @@ export function TestSummaryStage({
       `SumCraft Test Report — ${classNameLabel} (${board})`,
       `Topic: ${topicTitle}`,
       `Score: ${correctCount} out of ${totalAttempted} attempted (${precisionPercent}% precision)`,
+      `XP Gained: +${xpInfo.xpEarned} XP (Class ${resolvedClassNum} · ${xpInfo.multiplier}×)`,
       `Average Time: ${avgTimeSeconds}s per question (Total ${formatDuration(totalTimeMs)})`,
       `Topic to Work On Next: ${focusSubtopic}`,
     ];
@@ -220,8 +234,8 @@ export function TestSummaryStage({
           )}
         </div>
 
-        {/* 4-Column Quantitative Metrics Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-6 py-6 border-b border-slate-200">
+        {/* 5-Column Quantitative Metrics Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-6 py-6 border-b border-slate-200">
           <div>
             <div className="text-xs font-medium text-slate-500">Marks Obtained</div>
             <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
@@ -244,6 +258,15 @@ export function TestSummaryStage({
             <div className="text-xs font-medium text-slate-500">Total Time</div>
             <div className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
               {formatDuration(totalTimeMs)}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-slate-500">XP Gained</div>
+            <div className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
+              +{xpInfo.xpEarned} XP
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
+              Class {resolvedClassNum} ({xpInfo.multiplier}×)
             </div>
           </div>
         </div>
@@ -460,15 +483,25 @@ export function TestSummaryStage({
           </div>
         </div>
 
+        {quizError && (
+          <div
+            role="alert"
+            className="no-print mt-6 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800"
+          >
+            {quizError}
+          </div>
+        )}
+
         {/* Bottom Actions */}
         <div className="no-print mt-7 flex flex-wrap items-center gap-3 border-t border-slate-200 pt-6">
           <button
             type="button"
             onClick={onRetakeQuiz}
-            className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+            disabled={isGeneratingQuiz}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-400 whitespace-nowrap shrink-0"
           >
-            <RotateCcw className="h-4 w-4" aria-hidden="true" />
-            New Questions on This Topic
+            <RotateCcw className={`h-4 w-4 ${isGeneratingQuiz ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {isGeneratingQuiz ? 'Building New Test...' : 'New Questions on This Topic'}
           </button>
 
           <button

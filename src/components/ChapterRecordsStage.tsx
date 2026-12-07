@@ -16,6 +16,7 @@ import {
 import {
   ChapterTestRecord,
   CurriculumBoard,
+  FIXED_BOARD,
 } from '../types/curriculum';
 import {
   clearChapterRecords,
@@ -23,6 +24,7 @@ import {
   readStudiedSheets,
   StudiedSheetMeta,
 } from '../utils/chapterRecords';
+import { calculateChapterTestXp } from '../utils/learnerJourney';
 
 interface ChapterRecordsStageProps {
   refreshTrigger: number;
@@ -68,20 +70,18 @@ export function ChapterRecordsStage({
   );
   const [selectedClassFilter, setSelectedClassFilter] = useState<number | 'all'>('all');
   const [trackerClassNum, setTrackerClassNum] = useState<number>(() => {
-    const initial = readChapterRecords();
-    if (initial.length > 0) return initial[0].classNumber;
-    const sheets = readStudiedSheets();
-    if (sheets.length > 0) return sheets[0].classNumber;
+    if (records.length > 0) return records[0].classNumber;
+    if (studiedSheets.length > 0) return studiedSheets[0].classNumber;
     return 6;
   });
   const [onlyTenMarker, setOnlyTenMarker] = useState<boolean>(false);
-  const [expandedId, setExpandedId] = useState<string | null>(() => {
-    const initial = readChapterRecords();
-    return initial.length > 0 ? initial[0].id : null;
-  });
+  const [expandedId, setExpandedId] = useState<string | null>(() =>
+    records.length > 0 ? records[0].id : null
+  );
   const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
+    if (refreshTrigger === 0) return;
     const nextRecords = readChapterRecords();
     const nextSheets = readStudiedSheets();
     setRecords(nextRecords);
@@ -186,7 +186,7 @@ export function ChapterRecordsStage({
         id: t.id,
         title: t.title,
         subtitle: t.subtitle,
-        board: 'NCERT / CBSE' as CurriculumBoard,
+        board: FIXED_BOARD,
       })),
       ...extras,
     ];
@@ -421,6 +421,9 @@ export function ChapterRecordsStage({
                         Best: {best.marksObtained}/{best.totalMarks}{' '}
                         <span className={`font-sans font-semibold ${tier.textClass}`}>
                           · {tier.label}
+                        </span>{' '}
+                        <span className="text-emerald-700">
+                          (+{calculateChapterTestXp(best.classNumber, best.marksObtained, best.totalMarks).xpEarned} XP)
                         </span>
                       </div>
                     ) : (
@@ -566,11 +569,12 @@ export function ChapterRecordsStage({
               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                 <tr>
                   <th className="px-5 py-3">Completed</th>
-                  <th className="px-5 py-3">Class &amp; Board</th>
+                  <th className="px-5 py-3">Class</th>
                   <th className="px-5 py-3">Chapter Done</th>
                   <th className="px-5 py-3">Test Format</th>
                   <th className="px-5 py-3 text-right">Marks Obtained</th>
                   <th className="px-5 py-3 text-right">Out of 10</th>
+                  <th className="px-5 py-3 text-right">XP Gained</th>
                   <th className="px-5 py-3 text-right">Avg Pace</th>
                   <th className="px-5 py-3">Focus Topic</th>
                   <th className="px-5 py-3 text-right">Details</th>
@@ -580,6 +584,11 @@ export function ChapterRecordsStage({
                 {filteredRecords.map((record) => {
                   const isExpanded = expandedId === record.id;
                   const tier = getMarksTier(record.marksOutOfTen);
+                  const xpEarned = calculateChapterTestXp(
+                    record.classNumber,
+                    record.marksObtained,
+                    record.totalMarks
+                  ).xpEarned;
 
                   return (
                     <Fragment key={record.id}>
@@ -590,7 +599,7 @@ export function ChapterRecordsStage({
                         <td className="px-5 py-3.5 text-xs text-slate-700 whitespace-nowrap">
                           <span className="font-semibold text-slate-900">{record.className}</span>
                           <span className="text-slate-400"> · </span>
-                          <span>{record.board}</span>
+                          <span>{FIXED_BOARD}</span>
                         </td>
                         <td className="px-5 py-3.5 font-medium text-slate-900 max-w-[260px]">
                           <div className="truncate">{record.topicTitle}</div>
@@ -610,6 +619,9 @@ export function ChapterRecordsStage({
                           <span className={`text-xs font-semibold ${tier.textClass}`}>
                             · {tier.label}
                           </span>
+                        </td>
+                        <td className="px-5 py-3.5 text-right font-mono font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                          +{xpEarned} XP
                         </td>
                         <td className="px-5 py-3.5 text-right font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                           {record.avgTimeSeconds}s / q
@@ -637,11 +649,11 @@ export function ChapterRecordsStage({
 
                       {isExpanded && (
                         <tr className="bg-slate-50/70">
-                          <td colSpan={9} className="px-6 py-5">
+                          <td colSpan={10} className="px-6 py-5">
                             <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
                               <div className="space-y-1 max-w-2xl">
                                 <div className="text-xs font-medium text-slate-500">
-                                  {record.className} · {record.board} · {record.topicTitle} · Total
+                                  {record.className} · {FIXED_BOARD} · {record.topicTitle} · Total
                                   Time{' '}
                                   <span className="font-mono tabular-nums">
                                     {formatDuration(record.totalTimeMs)}

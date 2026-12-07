@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -27,6 +27,25 @@ function formatClock(ms: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+const QuizClock = memo(function QuizClock({ startMs }: { startMs: number }) {
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    setElapsedMs(0);
+    const interval = window.setInterval(() => {
+      setElapsedMs(Date.now() - startMs);
+    }, 500);
+    return () => window.clearInterval(interval);
+  }, [startMs]);
+
+  return (
+    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700">
+      <Timer className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+      {formatClock(elapsedMs)}
+    </span>
+  );
+});
+
 export function TopicQuizStage({
   classNameLabel,
   topicTitle,
@@ -38,10 +57,10 @@ export function TopicQuizStage({
   const [attempts, setAttempts] = useState<McqAttempt[]>([]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [showHint, setShowHint] = useState(false);
-  const [elapsedMs, setElapsedMs] = useState(0);
+  const [quizStartMs, setQuizStartMs] = useState<number>(() => Date.now());
 
-  const quizStartRef = useRef<number>(Date.now());
-  const questionStartRef = useRef<number>(Date.now());
+  const quizStartRef = useRef<number>(quizStartMs);
+  const questionStartRef = useRef<number>(quizStartMs);
   const autoAdvanceTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -49,10 +68,10 @@ export function TopicQuizStage({
     setAttempts([]);
     setSelectedIdx(null);
     setShowHint(false);
-    setElapsedMs(0);
     const now = Date.now();
     quizStartRef.current = now;
     questionStartRef.current = now;
+    setQuizStartMs(now);
 
     return () => {
       if (autoAdvanceTimerRef.current !== null) {
@@ -60,13 +79,6 @@ export function TopicQuizStage({
       }
     };
   }, [questions]);
-
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      setElapsedMs(Date.now() - quizStartRef.current);
-    }, 500);
-    return () => window.clearInterval(interval);
-  }, []);
 
   const currentQuestion = questions[currentIdx];
   if (!currentQuestion) {
@@ -144,7 +156,13 @@ export function TopicQuizStage({
         <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600">
           <button
             type="button"
-            onClick={() => onBackToSheet(currentQuestion.sheetPageRef)}
+            onClick={() => {
+              if (autoAdvanceTimerRef.current !== null) {
+                window.clearTimeout(autoAdvanceTimerRef.current);
+                autoAdvanceTimerRef.current = null;
+              }
+              onBackToSheet(currentQuestion.sheetPageRef);
+            }}
             className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -164,10 +182,7 @@ export function TopicQuizStage({
           <span className="font-mono tabular-nums text-slate-900">
             Score: {correctCount} / {attemptedCount} attempted
           </span>
-          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700">
-            <Timer className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-            {formatClock(elapsedMs)}
-          </span>
+          <QuizClock startMs={quizStartMs} />
         </div>
       </div>
 

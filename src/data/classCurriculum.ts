@@ -1,11 +1,4 @@
-import { ClassProfile, CurriculumBoard, CurriculumTopic } from '../types/curriculum';
-
-export const CURRICULUM_BOARDS: CurriculumBoard[] = [
-  'NCERT / CBSE',
-  'Common Core (US)',
-  'UK National Curriculum',
-  'ICSE / Cambridge',
-];
+import { ClassProfile, CurriculumTopic } from '../types/curriculum';
 
 export const CLASS_PROFILES: ClassProfile[] = [
   {

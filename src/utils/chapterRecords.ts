@@ -1,6 +1,12 @@
 import { BASELINE_TOPICS_BY_CLASS, CLASS_PROFILES } from '../data/classCurriculum';
-import { ChapterTestRecord, CurriculumBoard, McqAttempt } from '../types/curriculum';
+import { ChapterTestRecord, CurriculumBoard, FIXED_BOARD, McqAttempt } from '../types/curriculum';
 import { SessionSummary } from '../types/math';
+import {
+  safeGetItem,
+  safeListKeysWithPrefix,
+  safeRemoveItem,
+  safeSetItem,
+} from './safeStorage';
 
 const CHAPTER_RECORDS_KEY = 'sumcraft_chapter_records_v1';
 const LEGACY_SESSIONS_KEY = 'sumcraft_sessions_v1';
@@ -49,7 +55,7 @@ function resolveTopicIdFromTitle(classNumber: number, topicTitle: string): strin
 
 function migrateLegacyClassSessions(existing: ChapterTestRecord[]): ChapterTestRecord[] {
   try {
-    const raw = window.localStorage.getItem(LEGACY_SESSIONS_KEY);
+    const raw = safeGetItem(LEGACY_SESSIONS_KEY);
     if (!raw) return existing;
     const sessions = JSON.parse(raw) as SessionSummary[];
     const existingIds = new Set(existing.map((r) => r.id));
@@ -75,7 +81,7 @@ function migrateLegacyClassSessions(existing: ChapterTestRecord[]): ChapterTestR
         completedAtLabel: s.completedAt,
         classNumber,
         className: profile.name,
-        board: (s.rangeLabel as CurriculumBoard) || 'NCERT / CBSE',
+        board: FIXED_BOARD,
         topicId: resolveTopicIdFromTitle(classNumber, topicTitle),
         topicTitle,
         marksObtained: s.correctCount,
@@ -106,7 +112,7 @@ function migrateLegacyClassSessions(existing: ChapterTestRecord[]): ChapterTestR
 
     if (migrated.length === 0) return existing;
     const merged = [...existing, ...migrated].slice(0, 100);
-    window.localStorage.setItem(CHAPTER_RECORDS_KEY, JSON.stringify(merged));
+    safeSetItem(CHAPTER_RECORDS_KEY, JSON.stringify(merged));
     return merged;
   } catch {
     return existing;
@@ -115,7 +121,7 @@ function migrateLegacyClassSessions(existing: ChapterTestRecord[]): ChapterTestR
 
 export function readChapterRecords(): ChapterTestRecord[] {
   try {
-    const raw = window.localStorage.getItem(CHAPTER_RECORDS_KEY);
+    const raw = safeGetItem(CHAPTER_RECORDS_KEY);
     const parsed = raw ? (JSON.parse(raw) as ChapterTestRecord[]) : [];
     return migrateLegacyClassSessions(Array.isArray(parsed) ? parsed : []);
   } catch {
@@ -126,10 +132,9 @@ export function readChapterRecords(): ChapterTestRecord[] {
 export function saveChapterRecord(record: ChapterTestRecord): ChapterTestRecord[] {
   const current = readChapterRecords();
   const next = [record, ...current.filter((r) => r.id !== record.id)].slice(0, 100);
-  try {
-    window.localStorage.setItem(CHAPTER_RECORDS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
+  safeSetItem(CHAPTER_RECORDS_KEY, JSON.stringify(next));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('sumcraft-journey-updated'));
   }
   return next;
 }
@@ -151,29 +156,20 @@ export function updateChapterRecordCoaching(
     };
   });
   if (updated) {
-    try {
-      window.localStorage.setItem(CHAPTER_RECORDS_KEY, JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
-    }
+    safeSetItem(CHAPTER_RECORDS_KEY, JSON.stringify(next));
   }
 }
 
 export function clearChapterRecords(): void {
-  try {
-    window.localStorage.removeItem(CHAPTER_RECORDS_KEY);
-  } catch {
-    // ignore storage errors
-  }
+  safeRemoveItem(CHAPTER_RECORDS_KEY);
 }
 
 export function readStudiedSheets(): StudiedSheetMeta[] {
   const results: StudiedSheetMeta[] = [];
   try {
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const key = window.localStorage.key(i);
-      if (!key || !key.startsWith(SHEET_CACHE_PREFIX)) continue;
-      const raw = window.localStorage.getItem(key);
+    const keys = safeListKeysWithPrefix(SHEET_CACHE_PREFIX);
+    for (const key of keys) {
+      const raw = safeGetItem(key);
       if (!raw) continue;
       const parsed = JSON.parse(raw) as {
         classNumber?: number;
@@ -186,7 +182,7 @@ export function readStudiedSheets(): StudiedSheetMeta[] {
       if (parsed.classNumber && parsed.topicId && parsed.topicTitle) {
         results.push({
           classNumber: parsed.classNumber,
-          board: parsed.board ?? 'NCERT / CBSE',
+          board: FIXED_BOARD,
           topicId: parsed.topicId,
           topicTitle: parsed.topicTitle,
           generatedDate: parsed.generatedDate ?? '',

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -7,67 +7,64 @@ import {
   ChevronRight,
   Play,
   Printer,
-  RefreshCw,
 } from 'lucide-react';
-import { StudySheet } from '../types/curriculum';
+import { FIXED_BOARD, StudySheet } from '../types/curriculum';
+import { calculateLessonSheetXp, readLessonProgress } from '../utils/learnerJourney';
 
 interface StudySheetReaderProps {
   sheet: StudySheet;
-  questionLimit: number;
   initialPage?: number;
   isGeneratingQuiz: boolean;
   isLoadingMorePages: boolean;
-  isRefreshingSheet: boolean;
-  refreshesUsed: number;
-  maxMonthlyRefreshes: number;
   quizError: string | null;
-  refreshError: string | null;
-  onChangeQuestionLimit: (limit: number) => void;
-  onRefreshSheet: () => void;
   onBackToTopics: () => void;
   onStartQuiz: () => void;
+  onPageViewed?: (pageNumber: number) => void;
 }
-
-const LIMIT_PRESETS = [5, 10, 15, 20];
 
 export function StudySheetReader({
   sheet,
-  questionLimit,
   initialPage = 1,
   isGeneratingQuiz,
   isLoadingMorePages,
-  isRefreshingSheet,
-  refreshesUsed,
-  maxMonthlyRefreshes,
   quizError,
-  refreshError,
-  onChangeQuestionLimit,
-  onRefreshSheet,
   onBackToTopics,
   onStartQuiz,
+  onPageViewed,
 }: StudySheetReaderProps) {
   const safeInitial = Math.max(1, Math.min(Math.max(1, sheet.pages.length), initialPage));
   const [currentPageIdx, setCurrentPageIdx] = useState(safeInitial - 1);
   const [printAllMode, setPrintAllMode] = useState(false);
 
-  // Reset to page 1 whenever a freshly refreshed sheet variation arrives
+  // Sync page when initialPage or sheet identity changes
   useEffect(() => {
-    setCurrentPageIdx(0);
-  }, [sheet.variationSeed]);
-
-  // Clamp currentPageIdx if pages array changes
-  useEffect(() => {
-    if (currentPageIdx >= sheet.pages.length && sheet.pages.length > 0) {
-      setCurrentPageIdx(sheet.pages.length - 1);
-    }
-  }, [sheet.pages.length, currentPageIdx]);
+    setCurrentPageIdx(
+      Math.max(0, Math.min(Math.max(0, sheet.pages.length - 1), initialPage - 1))
+    );
+  }, [sheet.topicId, sheet.classNumber, sheet.variationSeed, initialPage, sheet.pages.length]);
 
   const activePage = sheet.pages[currentPageIdx] ?? sheet.pages[0];
+  const activePageNumber = activePage?.pageNumber;
+  const onPageViewedRef = useRef(onPageViewed);
+  onPageViewedRef.current = onPageViewed;
+
+  useEffect(() => {
+    if (activePageNumber && onPageViewedRef.current) {
+      onPageViewedRef.current(activePageNumber);
+    }
+  }, [sheet.topicId, sheet.classNumber, activePageNumber]);
+
   const loadedPagesCount = sheet.pages.length;
   const totalExpectedPages = isLoadingMorePages ? 10 : loadedPagesCount;
   const isLastPage = !isLoadingMorePages && currentPageIdx >= loadedPagesCount - 1;
-  const refreshesLeft = Math.max(0, maxMonthlyRefreshes - refreshesUsed);
-  const canRefresh = refreshesLeft > 0 && !isRefreshingSheet && !isLoadingMorePages;
+  const trackedLesson = readLessonProgress().find(
+    (item) => item.classNumber === sheet.classNumber && item.topicId === sheet.topicId
+  );
+  const pagesViewedCount = Math.max(
+    1,
+    trackedLesson?.pagesRead.length ?? (activePageNumber ?? 1)
+  );
+  const sheetXpInfo = calculateLessonSheetXp(sheet.classNumber, pagesViewedCount);
 
   const handlePrintSheet = () => {
     setPrintAllMode(true);
@@ -99,18 +96,16 @@ export function StudySheetReader({
               <span aria-hidden="true">·</span>
               <span>{sheet.className}</span>
               <span aria-hidden="true">·</span>
-              <span>{sheet.board}</span>
+              <span>{FIXED_BOARD}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
                 {isLoadingMorePages
                   ? `Loading pages (${loadedPagesCount}/10 ready)`
-                  : sheet.provider === 'chatgpt'
-                    ? `${loadedPagesCount}-Page ChatGPT Sheet Stream`
-                    : `${loadedPagesCount}-Page AI Study Sheet`}
+                  : `${loadedPagesCount}-Page Gemini AI Study Sheet`}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="tabular-nums text-slate-600">
-                {refreshesLeft} of {maxMonthlyRefreshes} refreshes left this month
+              <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                +{sheetXpInfo.xpEarned} XP ({pagesViewedCount}/10 pages)
               </span>
             </div>
             <h2 className="mt-1 text-xl font-bold text-slate-900 text-balance">
@@ -119,28 +114,6 @@ export function StudySheetReader({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={onRefreshSheet}
-              disabled={!canRefresh}
-              title={
-                refreshesLeft <= 0
-                  ? 'Monthly refresh limit (3/month) reached for this topic in this class'
-                  : 'Generate brand-new AI study material for this topic'
-              }
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isRefreshingSheet ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {isRefreshingSheet
-                ? 'Refreshing...'
-                : refreshesLeft > 0
-                  ? `Refresh Material (${refreshesLeft}/${maxMonthlyRefreshes})`
-                  : 'Limit Reached (0/3)'}
-            </button>
-
             <button
               type="button"
               onClick={handlePrintSheet}
@@ -162,53 +135,18 @@ export function StudySheetReader({
                 ? 'Preparing Test...'
                 : isLoadingMorePages
                   ? 'Finishing Pages...'
-                  : `Start ${questionLimit}-Marker Test`}
+                  : 'Start 10-Marker Test'}
             </button>
           </div>
         </div>
 
-        {/* Question Limit Control & Summary */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-3.5">
-          <p className="text-xs text-slate-600 max-w-2xl leading-relaxed">
-            {sheet.summaryOverview}
-          </p>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
-              Question Limit:
-            </span>
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-              {LIMIT_PRESETS.map((num) => (
-                <button
-                  key={num}
-                  type="button"
-                  onClick={() => onChangeQuestionLimit(num)}
-                  className={`min-h-[30px] rounded-md px-2.5 text-xs font-mono font-semibold tabular-nums transition-colors whitespace-nowrap shrink-0 ${
-                    questionLimit === num
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {num}
-                </button>
-              ))}
-            </div>
-            <input
-              type="number"
-              min={3}
-              max={30}
-              aria-label="Custom question limit"
-              value={questionLimit}
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                if (!Number.isNaN(val)) {
-                  onChangeQuestionLimit(Math.max(3, Math.min(30, val)));
-                }
-              }}
-              className="w-16 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
-            />
+        {sheet.summaryOverview && (
+          <div className="mt-3.5 border-t border-slate-100 pt-3">
+            <p className="text-xs text-slate-600 max-w-3xl leading-relaxed">
+              {sheet.summaryOverview}
+            </p>
           </div>
-        </div>
+        )}
 
         {quizError && (
           <div
@@ -216,15 +154,6 @@ export function StudySheetReader({
             className="mt-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800"
           >
             {quizError}
-          </div>
-        )}
-
-        {refreshError && (
-          <div
-            role="alert"
-            className="mt-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800"
-          >
-            {refreshError}
           </div>
         )}
       </div>
@@ -369,6 +298,15 @@ export function StudySheetReader({
             </div>
           </div>
 
+          {quizError && isLastPage && (
+            <div
+              role="alert"
+              className="mt-6 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800"
+            >
+              {quizError}
+            </div>
+          )}
+
           {/* Bottom Page Navigation */}
           <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5">
             <button
@@ -406,7 +344,7 @@ export function StudySheetReader({
               >
                 {isGeneratingQuiz
                   ? 'Building Test...'
-                  : `Take ${questionLimit}-Marker Test`}
+                  : 'Take 10-Marker Test'}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
@@ -419,7 +357,7 @@ export function StudySheetReader({
         <div className="border-b border-slate-400 pb-4">
           <h1 className="text-2xl font-bold text-black">{sheet.topicTitle}</h1>
           <p className="text-xs text-slate-700 mt-1">
-            {sheet.className} · {sheet.board} · {loadedPagesCount}-Page Study Sheet · {sheet.generatedDate}
+            {sheet.className} · {FIXED_BOARD} · {loadedPagesCount}-Page Study Sheet · {sheet.generatedDate}
           </p>
         </div>
         {sheet.pages.map((page, idx) => (

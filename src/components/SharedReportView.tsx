@@ -21,7 +21,7 @@ export function SharedReportView({ report, onDismiss }: SharedReportViewProps) {
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
           <div className="text-xs font-medium text-slate-500">
-            Shared SumCraft Test Report · {report.className} · {report.board} · {report.date}
+            Shared SumCraft Test Report · {report.className} · NCERT · {report.date}
           </div>
           <h2 className="mt-1.5 text-2xl font-bold text-slate-900">{report.topicTitle}</h2>
         </div>

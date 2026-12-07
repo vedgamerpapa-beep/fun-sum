@@ -11,9 +11,6 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const MODEL_NAME = 'gemini-4-hydrogen';
 const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
-const DEFAULT_OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-
-type AiProvider = 'chatgpt' | 'gemini';
 
 // Track per-model quota cooldowns so an exhausted free-tier daily model is skipped immediately
 const modelCooldownUntil = new Map<string, number>();
@@ -23,26 +20,50 @@ function hasGeminiKey(): boolean {
   return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
 }
 
-function hasOpenAIKey(): boolean {
-  const apiKey = process.env.OPENAI_API_KEY;
-  return Boolean(apiKey && apiKey !== 'MY_OPENAI_API_KEY');
+function isAllowedPublicOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'fun-sum.in' ||
+      host === 'www.fun-sum.in' ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com')
+    ) {
+      return true;
+    }
+    const appUrl = process.env.APP_URL;
+    if (appUrl && appUrl !== 'MY_APP_URL') {
+      try {
+        if (new URL(appUrl).hostname.toLowerCase() === host) {
+          return true;
+        }
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
-function resolveProvider(requested?: string): AiProvider {
-  if (requested === 'chatgpt') return 'chatgpt';
-  if (requested === 'gemini') return 'gemini';
-  if (requested === 'auto') {
-    return hasOpenAIKey() ? 'chatgpt' : 'gemini';
-  }
-  return 'gemini';
-}
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedGeminiApiKey = '';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+    throw new Error('GEMINI_API_KEY is not configured in Settings > Secrets.');
   }
-  return new GoogleGenAI({
+  if (cachedGeminiClient && cachedGeminiApiKey === apiKey) {
+    return cachedGeminiClient;
+  }
+  cachedGeminiApiKey = apiKey;
+  cachedGeminiClient = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -50,68 +71,13 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
-}
-
-function getOpenAIConfig(): { apiKey: string; model: string } {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
-    throw new Error(
-      'OPENAI_API_KEY is not configured. Add OPENAI_API_KEY in Settings > Secrets to stream sheets via ChatGPT, or switch to Gemini.'
-    );
-  }
-  return { apiKey, model: DEFAULT_OPENAI_MODEL };
-}
-
-async function callOpenAIChatJson(
-  systemInstruction: string,
-  userPrompt: string
-): Promise<string> {
-  const { apiKey, model } = getOpenAIConfig();
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      response_format: { type: 'json_object' },
-      temperature: 0.5,
-      messages: [
-        { role: 'system', content: systemInstruction },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    let errMsg = `OpenAI ChatGPT error (${response.status})`;
-    try {
-      const parsed = JSON.parse(errText) as { error?: { message?: string; code?: string } };
-      if (parsed?.error?.message) {
-        errMsg = `OpenAI (${response.status}): ${parsed.error.message}`;
-      }
-    } catch {
-      if (errText) errMsg = `OpenAI (${response.status}): ${errText.slice(0, 220)}`;
-    }
-    throw new Error(errMsg);
-  }
-
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
-  };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error('Empty response received from ChatGPT.');
-  }
-  return content;
+  return cachedGeminiClient;
 }
 
 function extractJsonObject(raw: string): unknown {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
-    throw new Error('Empty response received from AI model.');
+    throw new Error('Empty response received from Gemini AI.');
   }
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
@@ -123,7 +89,7 @@ function extractJsonObject(raw: string): unknown {
     if (firstBrace !== -1 && lastBrace > firstBrace) {
       return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
     }
-    throw new Error('Could not parse structured JSON from AI response.');
+    throw new Error('Could not parse structured JSON from Gemini response.');
   }
 }
 
@@ -141,20 +107,19 @@ function recordModelCooldown(modelName: string, message: string): void {
     message.includes('PerDay') ||
     message.includes('FreeTier');
   if (isDailyQuota) {
-    // Skip exhausted daily-quota model for 1 hour in this server process
     modelCooldownUntil.set(modelName, Date.now() + 60 * 60 * 1000);
   } else if (isQuotaOrRateError(message)) {
-    // Short-term RPM cooldown
     modelCooldownUntil.set(modelName, Date.now() + 20 * 1000);
   }
 }
 
-async function withRetry<T>(fn: (modelName: string) => Promise<T>): Promise<T> {
+async function withRetry<T>(
+  fn: (modelName: string, signal: AbortSignal) => Promise<T>
+): Promise<T> {
   const now = Date.now();
   const candidates = [MODEL_NAME, FALLBACK_MODEL_NAME].filter(
     (m) => (modelCooldownUntil.get(m) ?? 0) <= now
   );
-  // If both cooled down briefly, still try fallback once
   const attemptModels =
     candidates.length > 0
       ? [...candidates, ...(candidates.includes(FALLBACK_MODEL_NAME) ? [] : [FALLBACK_MODEL_NAME])]
@@ -163,9 +128,14 @@ async function withRetry<T>(fn: (modelName: string) => Promise<T>): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt < attemptModels.length; attempt++) {
     const targetModel = attemptModels[attempt];
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
     try {
-      return await fn(targetModel);
+      const result = await fn(targetModel, controller.signal);
+      clearTimeout(timeoutId);
+      return result;
     } catch (err) {
+      clearTimeout(timeoutId);
       lastError = err;
       const message = err instanceof Error ? err.message : String(err);
       if (
@@ -178,9 +148,9 @@ async function withRetry<T>(fn: (modelName: string) => Promise<T>): Promise<T> {
       recordModelCooldown(targetModel, message);
       if (attempt < attemptModels.length - 1) {
         console.warn(
-          `[Gemini fallback] ${targetModel} unavailable, switching to ${attemptModels[attempt + 1]}.`
+          `[Gemini fallback] ${targetModel} unavailable (${message.slice(0, 120)}), switching to ${attemptModels[attempt + 1]}.`
         );
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, 350));
       } else {
         console.error(`[Gemini failed on ${targetModel}]:`, message);
       }
@@ -207,25 +177,19 @@ function formatErrorStatus(err: unknown): { status: number; message: string } {
   if (cleanMessage.includes('not configured')) {
     return { status: 503, message: cleanMessage };
   }
-  if (cleanMessage.includes('OpenAI (401)') || cleanMessage.includes('Incorrect API key')) {
-    return {
-      status: 403,
-      message: 'Invalid OpenAI API key. Please check OPENAI_API_KEY in Settings > Secrets.',
-    };
-  }
-  if (cleanMessage.includes('OpenAI (429)')) {
-    return {
-      status: 429,
-      message: cleanMessage,
-    };
-  }
-  if (cleanMessage.includes('PERMISSION_DENIED') || cleanMessage.includes('API_KEY_INVALID')) {
+  const combined = `${rawMessage}\n${cleanMessage}`;
+  if (combined.includes('PERMISSION_DENIED') || combined.includes('API_KEY_INVALID')) {
     return { status: 403, message: 'Invalid or unauthorized Gemini API key. Check Settings > Secrets.' };
   }
-  if (cleanMessage.includes('RESOURCE_EXHAUSTED') || cleanMessage.includes('429')) {
+  if (
+    combined.includes('RESOURCE_EXHAUSTED') ||
+    combined.includes('429') ||
+    combined.includes('exceeded your current quota')
+  ) {
     if (
-      cleanMessage.includes('PerDay') ||
-      cleanMessage.includes('exceeded your current quota')
+      combined.includes('PerDay') ||
+      combined.includes('FreeTier') ||
+      combined.includes('exceeded your current quota')
     ) {
       return {
         status: 429,
@@ -235,13 +199,13 @@ function formatErrorStatus(err: unknown): { status: number; message: string } {
     }
     return {
       status: 429,
-      message: 'AI study generator is temporarily busy (rate limit). Please click again in a few seconds.',
+      message: 'Gemini AI generator is temporarily busy (rate limit). Please retry in a few seconds.',
     };
   }
-  if (cleanMessage.includes('UNAVAILABLE') || cleanMessage.includes('503') || cleanMessage.includes('high demand')) {
+  if (combined.includes('UNAVAILABLE') || combined.includes('503') || combined.includes('high demand')) {
     return {
       status: 503,
-      message: 'AI tutor service is experiencing temporary high demand. Please retry in a moment.',
+      message: 'Gemini AI service is experiencing temporary high demand. Please retry in a moment.',
     };
   }
   return { status: 500, message: cleanMessage };
@@ -249,124 +213,41 @@ function formatErrorStatus(err: unknown): { status: number; message: string } {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  app.get('/api/curriculum/providers', (_req, res) => {
+  // Allow public custom domain (fun-sum.in) and preview/shared hosts to call stateless /api/* routes cleanly
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && isAllowedPublicOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
     res.json({
-      chatgptConfigured: hasOpenAIKey(),
+      ok: true,
+      service: 'sumcraft',
+      chatgptConfigured: false,
       geminiConfigured: hasGeminiKey(),
-      openAiModel: DEFAULT_OPENAI_MODEL,
     });
   });
 
-  // 1. Sync daily topics for a selected class using Google Search Grounding
-  app.post('/api/curriculum/topics', async (req, res) => {
-    try {
-      const {
-        classNumber,
-        className,
-        thinkingCapability,
-        questionFramingStyle,
-        board,
-        todayDate,
-        baselineTopics,
-      } = req.body ?? {};
-
-      if (!classNumber || !className || !board) {
-        res.status(400).json({ error: 'classNumber, className, and board are required.' });
-        return;
-      }
-
-      const ai = getGeminiClient();
-      const dateStr = typeof todayDate === 'string' && todayDate ? todayDate : new Date().toISOString().slice(0, 10);
-
-      const prompt = `You are a mathematics curriculum specialist. Today's date is ${dateStr}.
-Target audience: ${className} (${board} curriculum).
-Student thinking capability profile: ${thinkingCapability}
-Question framing style: ${questionFramingStyle}
-
-Use Google Search to check for recent or upcoming 2025/2026/2027 textbook and syllabus updates, rationalized chapters, competency-based changes, or new book editions (such as NCERT/CBSE new edition textbooks, Common Core revisions, UK DfE math updates, or ICSE/Cambridge updates) relevant to ${className} Mathematics under ${board}.
-
-Baseline topics for reference: ${JSON.stringify(baselineTopics || [])}
-
-Return ONLY valid JSON (no commentary outside JSON) with this exact structure:
-{
-  "updateSummary": "1-2 concise sentences summarizing today's syllabus status and any upcoming textbook/chapter adjustments for this class.",
-  "topics": [
-    {
-      "id": "slug-id",
-      "title": "Topic Title",
-      "subtitle": "Concise 1-line description of what this covers",
-      "thinkingFocus": "How this topic develops ${className}'s specific thinking capability",
-      "coreSubtopics": ["Subtopic 1", "Subtopic 2", "Subtopic 3", "Subtopic 4"],
-      "bookUpdateNote": "Specific note on how this reflects current or upcoming textbook changes/emphasis",
-      "isUpdatedToday": true,
-      "difficultyBand": "Foundational | Preparatory | Middle Stage | Secondary | Senior Secondary",
-      "recommendedQuestionLimit": 10
-    }
-  ]
-}
-Provide EXACTLY 6 comprehensive core topics tailored precisely to ${className}'s thinking capability.`;
-
-      const result = await withRetry(async (model) => {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
-        });
-        return response;
-      });
-
-      const parsed = extractJsonObject(result.text ?? '') as {
-        updateSummary?: string;
-        topics?: unknown[];
-      };
-
-      const rawChunks = result.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-      const sources: { title: string; uri: string }[] = [];
-      const seenUris = new Set<string>();
-      for (const chunk of rawChunks) {
-        const web = (chunk as { web?: { uri?: string; title?: string } }).web;
-        if (web?.uri && !seenUris.has(web.uri)) {
-          seenUris.add(web.uri);
-          sources.push({
-            title: web.title || web.uri,
-            uri: web.uri,
-          });
-        }
-      }
-
-      if (!Array.isArray(parsed.topics) || parsed.topics.length === 0) {
-        throw new Error('Model returned no topics for this class.');
-      }
-
-      const normalizedTopics = parsed.topics.slice(0, 6);
-      if (normalizedTopics.length < 6 && Array.isArray(baselineTopics)) {
-        const existingIds = new Set(
-          normalizedTopics.map((t) => (t as { id?: string })?.id).filter(Boolean),
-        );
-        for (const baseTopic of baselineTopics) {
-          if (normalizedTopics.length >= 6) break;
-          if (!existingIds.has((baseTopic as { id?: string })?.id)) {
-            normalizedTopics.push(baseTopic);
-          }
-        }
-      }
-
-      res.json({
-        classNumber,
-        board,
-        syncedDate: dateStr,
-        updateSummary: parsed.updateSummary || `Topics synchronized with ${board} updates for ${dateStr}.`,
-        topics: normalizedTopics,
-        sources: sources.slice(0, 6),
-      });
-    } catch (err) {
-      const { status, message } = formatErrorStatus(err);
-      res.status(status).json({ error: message });
-    }
+  app.get('/api/curriculum/providers', (_req, res) => {
+    res.json({
+      defaultProvider: 'gemini',
+      chatgptConfigured: false,
+      geminiConfigured: hasGeminiKey(),
+    });
   });
 
   const SHEET_PAGE_SCHEMA = {
@@ -429,8 +310,7 @@ Provide EXACTLY 6 comprehensive core topics tailored precisely to ${className}'s
   ];
 
   async function generateSheetBatch(
-    provider: AiProvider,
-    ai: GoogleGenAI | null,
+    ai: GoogleGenAI,
     params: {
       className: string;
       thinkingCapability: string;
@@ -441,7 +321,6 @@ Provide EXACTLY 6 comprehensive core topics tailored precisely to ${className}'s
       thinkingFocus: string;
       bookUpdateNote: string;
       coreSubtopics: string[];
-      refreshNumber: number;
       variationSeed: string;
     },
     startPage: number,
@@ -450,85 +329,48 @@ Provide EXACTLY 6 comprehensive core topics tailored precisely to ${className}'s
     const count = endPage - startPage + 1;
     const pageSpec = PAGE_OUTLINE.slice(startPage - 1, endPage).join('\n   - ');
 
-    const refreshInstruction =
-      params.refreshNumber > 0
-        ? `FRESH EDITION NOTICE (Refresh #${params.refreshNumber}, Seed: ${params.variationSeed}):
-This student has requested fresh study material! Invent brand-new numbers, fresh real-world scenarios, different worked examples, and new mental-math analogies than standard defaults so this study sheet feels completely new.`
-        : `Create an authoritative, fresh study edition (Seed: ${params.variationSeed}).`;
-
-    const prompt = `Create Pages ${startPage}–${endPage} (EXACTLY ${count} pages) of a 10-page mathematics study sheet for ${params.className} (${params.board}) on "${params.topicTitle}".
-Topic overview: ${params.topicSubtitle}
+    const prompt = `Create Pages ${startPage}–${endPage} (EXACTLY ${count} pages) of a 10-page NCERT mathematics study sheet for ${params.className} on "${params.topicTitle}" (Seed: ${params.variationSeed}).
+Overview: ${params.topicSubtitle}
 Core subtopics: ${params.coreSubtopics.join(', ')}
-Student cognitive capability: ${params.thinkingCapability}
+Student capability: ${params.thinkingCapability}
 Thinking focus: ${params.thinkingFocus}
-Question framing style: ${params.questionFramingStyle}
+Framing style: ${params.questionFramingStyle}
 Textbook alignment: ${params.bookUpdateNote}
-
-${refreshInstruction}
 
 Pages to generate right now:
    - ${pageSpec}
 
-    Keep each page crisp, engaging, and crystal clear for ${params.className}:
-- "explanation": 85–125 words of clear teaching prose.
-- "keyFormulasOrRules": 2–4 concise rules or formulas.
-- "exampleProblem": a concrete example problem.
-- "exampleSteps": 2–4 clear step-by-step solution lines.
-- "exampleAnswer": the exact final answer.
-- "speedTip": 1 practical shortcut for solving faster.
-- "quickCheckNote": 1 key fact that will be tested in the quiz.`;
+Keep each page crisp, accurate, and clear for ${params.className}:
+- "explanation": 65–95 words of clear teaching prose.
+- "keyFormulasOrRules": 2–3 concise rules or formulas.
+- "exampleProblem": 1 concrete worked problem.
+- "exampleSteps": 2–3 step-by-step solution lines.
+- "exampleAnswer": exact final answer.
+- "speedTip": 1 practical shortcut.
+- "quickCheckNote": 1 key fact tested in the 10-marker quiz.`;
 
-    let rawJsonText = '';
-    if (provider === 'chatgpt') {
-      const jsonContract = `Return ONLY valid JSON with this exact schema:
-{
-  "summaryOverview": "1-2 sentence overview of the topic",
-  "pages": [
-    {
-      "pageNumber": number,
-      "title": "string",
-      "sectionTag": "string",
-      "learningObjective": "string",
-      "explanation": "string",
-      "keyFormulasOrRules": ["string"],
-      "exampleProblem": "string",
-      "exampleSteps": ["string"],
-      "exampleAnswer": "string",
-      "speedTip": "string",
-      "quickCheckNote": "string"
-    }
-  ]
-}
-Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endPage}.`;
-      rawJsonText = await callOpenAIChatJson(
-        'You are an expert mathematics educator creating structured 10-page study sheets in strict JSON.',
-        `${prompt}\n\n${jsonContract}`
-      );
-    } else {
-      const geminiClient = ai ?? getGeminiClient();
-      const response = await withRetry((model) =>
-        geminiClient.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: {
-              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
-            },
-            responseMimeType: 'application/json',
-            responseSchema: SHEET_PAGE_SCHEMA,
+    const response = await withRetry((model, signal) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          abortSignal: signal,
+          thinkingConfig: {
+            thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
           },
-        })
-      );
-      rawJsonText = response.text ?? '';
-    }
+          responseMimeType: 'application/json',
+          responseSchema: SHEET_PAGE_SCHEMA,
+        },
+      })
+    );
 
-    const parsed = extractJsonObject(rawJsonText) as {
+    const parsed = extractJsonObject(response.text ?? '') as {
       summaryOverview?: string;
       pages?: Array<Record<string, unknown>>;
     };
 
     if (!Array.isArray(parsed.pages) || parsed.pages.length === 0) {
-      throw new Error(`Failed to generate pages ${startPage}–${endPage} of study sheet.`);
+      throw new Error(`Gemini failed to generate pages ${startPage}–${endPage} of study sheet.`);
     }
 
     const normalizedPages = parsed.pages.slice(0, count).map((p, idx) => ({
@@ -553,18 +395,30 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
     };
   }
 
-  async function handleSheetStream(
-    req: express.Request,
-    res: express.Response,
-    defaultProvider: AiProvider | 'auto'
-  ) {
+  // 1a. Stream 10-page Core Topic Study Sheet progressively via Gemini AI
+  app.post('/api/curriculum/sheet-stream', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const keepaliveTimer = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 4000);
+
     const sendEvent = (event: string, data: unknown) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      if (!clientClosed && !res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
     };
 
     try {
@@ -573,32 +427,26 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         className,
         thinkingCapability = '',
         questionFramingStyle = '',
-        board = 'NCERT / CBSE',
         topicId = '',
         topicTitle,
         topicSubtitle = '',
         thinkingFocus = '',
-        bookUpdateNote = 'Standard syllabus',
+        bookUpdateNote = 'Standard NCERT syllabus',
         coreSubtopics = [],
-        refreshNumber = 0,
         variationSeed = Date.now().toString(36),
-        provider: requestedProvider,
       } = req.body ?? {};
+      const board = 'NCERT';
 
       if (!className || !topicTitle) {
         sendEvent('error', { error: 'className and topicTitle are required.' });
+        clearInterval(keepaliveTimer);
         res.end();
         return;
       }
 
-      const activeProvider = resolveProvider(
-        typeof requestedProvider === 'string' ? requestedProvider : defaultProvider
-      );
-      const providerLabel = activeProvider === 'chatgpt' ? 'ChatGPT' : 'Gemini AI';
+      const ai = getGeminiClient();
+      sendEvent('status', { message: 'Writing Pages 1–3 with Gemini AI...' });
 
-      sendEvent('status', { message: `Writing Pages 1–3 with ${providerLabel}...` });
-
-      const ai = activeProvider === 'gemini' ? getGeminiClient() : null;
       const todayDate = new Date().toISOString().slice(0, 10);
       const sharedParams = {
         className,
@@ -610,11 +458,12 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         thinkingFocus,
         bookUpdateNote,
         coreSubtopics: Array.isArray(coreSubtopics) ? coreSubtopics : [],
-        refreshNumber: Number(refreshNumber) || 0,
         variationSeed: String(variationSeed),
       };
 
-      const batch1 = await generateSheetBatch(activeProvider, ai, sharedParams, 1, 3);
+      const batch1 = await generateSheetBatch(ai, sharedParams, 1, 3);
+      if (clientClosed) return;
+
       sendEvent('batch1', {
         classNumber,
         className,
@@ -624,33 +473,28 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         generatedDate: todayDate,
         summaryOverview: batch1.summaryOverview,
         pages: batch1.pages,
-        refreshCount: sharedParams.refreshNumber,
         variationSeed: sharedParams.variationSeed,
-        provider: activeProvider,
+        provider: 'gemini',
       });
 
-      const batch2 = await generateSheetBatch(activeProvider, ai, sharedParams, 4, 10);
-      sendEvent('batch2', { pages: batch2.pages });
+      const batch2 = await generateSheetBatch(ai, sharedParams, 4, 10);
+      if (clientClosed) return;
 
-      sendEvent('complete', { ok: true, provider: activeProvider });
+      sendEvent('batch2', { pages: batch2.pages });
+      sendEvent('complete', { ok: true, provider: 'gemini' });
       res.end();
     } catch (err) {
       const { message } = formatErrorStatus(err);
       sendEvent('error', { error: message });
-      res.end();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      clearInterval(keepaliveTimer);
     }
-  }
-
-  // 2a. Stream 10-page Core Topic Study Sheet progressively (ChatGPT dedicated + unified stream)
-  app.post('/api/curriculum/chatgpt-sheet-stream', async (req, res) => {
-    await handleSheetStream(req, res, 'chatgpt');
   });
 
-  app.post('/api/curriculum/sheet-stream', async (req, res) => {
-    await handleSheetStream(req, res, 'auto');
-  });
-
-  // 2b. Non-streaming 10-page Core Topic Study Sheet endpoint
+  // 1b. Non-streaming 10-page Core Topic Study Sheet endpoint (Gemini)
   app.post('/api/curriculum/sheet', async (req, res) => {
     try {
       const {
@@ -658,27 +502,22 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         className,
         thinkingCapability = '',
         questionFramingStyle = '',
-        board = 'NCERT / CBSE',
         topicId = '',
         topicTitle,
         topicSubtitle = '',
         thinkingFocus = '',
-        bookUpdateNote = 'Standard syllabus',
+        bookUpdateNote = 'Standard NCERT syllabus',
         coreSubtopics = [],
-        refreshNumber = 0,
         variationSeed = Date.now().toString(36),
-        provider: requestedProvider,
       } = req.body ?? {};
+      const board = 'NCERT';
 
       if (!className || !topicTitle) {
         res.status(400).json({ error: 'className and topicTitle are required.' });
         return;
       }
 
-      const activeProvider = resolveProvider(
-        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
-      );
-      const ai = activeProvider === 'gemini' ? getGeminiClient() : null;
+      const ai = getGeminiClient();
       const todayDate = new Date().toISOString().slice(0, 10);
       const sharedParams = {
         className,
@@ -690,12 +529,11 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         thinkingFocus,
         bookUpdateNote,
         coreSubtopics: Array.isArray(coreSubtopics) ? coreSubtopics : [],
-        refreshNumber: Number(refreshNumber) || 0,
         variationSeed: String(variationSeed),
       };
 
-      const batch1 = await generateSheetBatch(activeProvider, ai, sharedParams, 1, 5);
-      const batch2 = await generateSheetBatch(activeProvider, ai, sharedParams, 6, 10);
+      const batch1 = await generateSheetBatch(ai, sharedParams, 1, 5);
+      const batch2 = await generateSheetBatch(ai, sharedParams, 6, 10);
 
       res.json({
         classNumber,
@@ -706,9 +544,8 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         generatedDate: todayDate,
         summaryOverview: batch1.summaryOverview,
         pages: [...batch1.pages, ...batch2.pages],
-        refreshCount: sharedParams.refreshNumber,
         variationSeed: sharedParams.variationSeed,
-        provider: activeProvider,
+        provider: 'gemini',
       });
     } catch (err) {
       const { status, message } = formatErrorStatus(err);
@@ -716,7 +553,7 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
     }
   });
 
-  // 3. Generate sheet-grounded 4-option MCQ questions up to the student's question limit
+  // 2. Generate sheet-grounded 10-marker 4-option MCQ test via Gemini
   app.post('/api/curriculum/questions', async (req, res) => {
     try {
       const {
@@ -726,7 +563,6 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         topicTitle,
         questionLimit,
         pages,
-        provider: requestedProvider,
       } = req.body ?? {};
 
       const limit = Math.max(3, Math.min(30, Number(questionLimit) || 10));
@@ -734,10 +570,6 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
         res.status(400).json({ error: 'className, topicTitle, and study sheet pages are required.' });
         return;
       }
-
-      const activeProvider = resolveProvider(
-        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
-      );
 
       const sheetDigest = pages
         .map(
@@ -748,144 +580,116 @@ Ensure "pages" has EXACTLY ${count} objects numbered ${startPage} through ${endP
             keyFormulasOrRules?: string[];
             quickCheckNote?: string;
           }) =>
-            `[Page ${p.pageNumber}: ${p.title}]\nExplanation: ${p.explanation}\nRules: ${(p.keyFormulasOrRules || []).join(' | ')}\nKey Takeaway: ${p.quickCheckNote || ''}`
+            `[Page ${p.pageNumber}: ${p.title}]\nSummary: ${(p.explanation || '').slice(0, 260)}\nRules: ${(p.keyFormulasOrRules || []).join(' | ')}\nKey Fact: ${p.quickCheckNote || ''}`
         )
         .join('\n\n');
 
-      const prompt = `Generate EXACTLY ${limit} multiple-choice questions for ${className} on "${topicTitle}".
+      const prompt = `Generate EXACTLY ${limit} multiple-choice questions for ${className} (NCERT) on "${topicTitle}".
 Student thinking capability: ${thinkingCapability}
 Question framing style: ${questionFramingStyle}
 
 CRITICAL RULES:
-1. Every question MUST be strictly based on the concepts, rules, examples, and methods taught in the 10-page Study Sheet below.
-2. Frame every question specifically for ${className}'s thinking capability (not trivially mechanical if higher class, not overly abstract if early class).
-3. Spread questions across different pages (1 to ${pages.length}) and distinct subtopics from the sheet.
-4. Each question MUST have EXACTLY 4 options in the "options" array, with ONLY 1 mathematically verified correct option at "correctIndex" (0, 1, 2, or 3). Vary correctIndex evenly across 0, 1, 2, 3.
-5. Do NOT include "A)", "B)", "C)", "D)" prefixes inside option strings—provide clean option text only.
-6. Double-check all arithmetic and algebra so the correctIndex option is 100% mathematically accurate.
-7. Include clear step-by-step "solutionSteps" and "explanation" so if a student makes a mistake, they immediately learn the exact answer and how to solve it, plus a "speedTip" for solving faster.
+1. Base every question on the concepts, rules, and methods taught in the Study Sheet below.
+2. Frame questions specifically for ${className}'s thinking level across distinct pages (1 to ${pages.length}).
+3. Solve each problem accurately first. Put the exact verified answer at "correctIndex" (0, 1, 2, or 3) inside "options" (4 distinct strings), and make the other 3 options plausible distractors. Vary correctIndex across 0–3.
+4. Do NOT prefix options with "A)", "B)", "C)", or "D)".
+5. Provide concise "explanation", 2–3 "solutionSteps", 1 "hint", and 1 "speedTip".
 
 STUDY SHEET CONTENT:
 ${sheetDigest}`;
 
-      let rawJsonText = '';
-      if (activeProvider === 'chatgpt') {
-        const jsonContract = `Return ONLY valid JSON:
-{
-  "questions": [
-    {
-      "questionNumber": 1,
-      "subtopic": "string",
-      "sheetPageRef": 1,
-      "thinkingSkill": "string",
-      "prompt": "string",
-      "options": ["opt1", "opt2", "opt3", "opt4"],
-      "correctIndex": 0,
-      "explanation": "string",
-      "solutionSteps": ["step 1", "step 2"],
-      "hint": "string",
-      "speedTip": "string"
-    }
-  ]
-}
-Ensure "questions" has EXACTLY ${limit} items.`;
-        rawJsonText = await callOpenAIChatJson(
-          'You are an expert mathematics examiner generating verified 4-option MCQ quizzes in strict JSON.',
-          `${prompt}\n\n${jsonContract}`
-        );
-      } else {
-        const ai = getGeminiClient();
-        const response = await withRetry((model) =>
-          ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              thinkingConfig: {
-                thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
-              },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  questions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        questionNumber: { type: Type.INTEGER },
-                        subtopic: { type: Type.STRING },
-                        sheetPageRef: { type: Type.INTEGER },
-                        thinkingSkill: { type: Type.STRING },
-                        prompt: { type: Type.STRING },
-                        options: {
-                          type: Type.ARRAY,
-                          items: { type: Type.STRING },
-                        },
-                        correctIndex: { type: Type.INTEGER },
-                        explanation: { type: Type.STRING },
-                        solutionSteps: {
-                          type: Type.ARRAY,
-                          items: { type: Type.STRING },
-                        },
-                        hint: { type: Type.STRING },
-                        speedTip: { type: Type.STRING },
+      const ai = getGeminiClient();
+      const parsed = await withRetry(async (model, signal) => {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            abortSignal: signal,
+            thinkingConfig: {
+              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+            },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      questionNumber: { type: Type.INTEGER },
+                      subtopic: { type: Type.STRING },
+                      sheetPageRef: { type: Type.INTEGER },
+                      thinkingSkill: { type: Type.STRING },
+                      prompt: { type: Type.STRING },
+                      options: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
                       },
-                      required: [
-                        'questionNumber',
-                        'subtopic',
-                        'sheetPageRef',
-                        'thinkingSkill',
-                        'prompt',
-                        'options',
-                        'correctIndex',
-                        'explanation',
-                        'solutionSteps',
-                        'hint',
-                        'speedTip',
-                      ],
+                      correctIndex: { type: Type.INTEGER },
+                      explanation: { type: Type.STRING },
+                      solutionSteps: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      hint: { type: Type.STRING },
+                      speedTip: { type: Type.STRING },
                     },
+                    required: [
+                      'questionNumber',
+                      'subtopic',
+                      'sheetPageRef',
+                      'thinkingSkill',
+                      'prompt',
+                      'options',
+                      'correctIndex',
+                      'explanation',
+                      'solutionSteps',
+                      'hint',
+                      'speedTip',
+                    ],
                   },
                 },
-                required: ['questions'],
               },
+              required: ['questions'],
             },
-          })
-        );
-        rawJsonText = response.text ?? '';
-      }
+          },
+        });
+        const json = extractJsonObject(response.text ?? '') as {
+          questions?: Array<{
+            questionNumber?: number;
+            subtopic?: string;
+            sheetPageRef?: number;
+            thinkingSkill?: string;
+            prompt?: string;
+            options?: string[];
+            correctIndex?: number;
+            explanation?: string;
+            solutionSteps?: string[];
+            hint?: string;
+            speedTip?: string;
+          }>;
+        };
+        if (!Array.isArray(json.questions) || json.questions.length === 0) {
+          throw new Error('Gemini failed to generate quiz questions.');
+        }
+        return json;
+      });
 
-      const parsed = extractJsonObject(rawJsonText) as {
-        questions?: Array<{
-          questionNumber?: number;
-          subtopic?: string;
-          sheetPageRef?: number;
-          thinkingSkill?: string;
-          prompt?: string;
-          options?: string[];
-          correctIndex?: number;
-          explanation?: string;
-          solutionSteps?: string[];
-          hint?: string;
-          speedTip?: string;
-        }>;
-      };
-
-      if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-        throw new Error('Failed to generate quiz questions.');
-      }
-
-      const normalized = parsed.questions.slice(0, limit).map((q, idx) => {
-        const opts = Array.isArray(q.options) ? q.options.slice(0, 4) : [];
+      const normalized = (parsed.questions ?? []).slice(0, limit).map((q, idx) => {
+        const opts = Array.isArray(q.options)
+          ? q.options.slice(0, 4).map((o) => String(o).replace(/^[A-D]\)\s*/i, '').trim())
+          : [];
         while (opts.length < 4) {
           opts.push(`Option ${opts.length + 1}`);
         }
         const safeCorrectIndex =
           typeof q.correctIndex === 'number' && q.correctIndex >= 0 && q.correctIndex <= 3
-            ? q.correctIndex
+            ? Math.floor(q.correctIndex)
             : 0;
         const safePage =
           typeof q.sheetPageRef === 'number' && q.sheetPageRef >= 1 && q.sheetPageRef <= pages.length
-            ? q.sheetPageRef
+            ? Math.floor(q.sheetPageRef)
             : 1;
 
         return {
@@ -898,9 +702,10 @@ Ensure "questions" has EXACTLY ${limit} items.`;
           options: opts as [string, string, string, string],
           correctIndex: safeCorrectIndex,
           explanation: q.explanation || '',
-          solutionSteps: Array.isArray(q.solutionSteps) && q.solutionSteps.length > 0
-            ? q.solutionSteps
-            : [q.explanation || 'Apply the rule from the study sheet.'],
+          solutionSteps:
+            Array.isArray(q.solutionSteps) && q.solutionSteps.length > 0
+              ? q.solutionSteps
+              : [q.explanation || 'Apply the rule from the study sheet.'],
           hint: q.hint || 'Review the corresponding formula in the study sheet.',
           speedTip: q.speedTip || 'Eliminate clearly out-of-range options first.',
         };
@@ -913,7 +718,7 @@ Ensure "questions" has EXACTLY ${limit} items.`;
     }
   });
 
-  // 4. Analyze completed quiz performance: hints, speed tips, and what topic to work on to go faster
+  // 3. Analyze completed quiz performance via Gemini
   app.post('/api/curriculum/analyze', async (req, res) => {
     try {
       const {
@@ -924,17 +729,12 @@ Ensure "questions" has EXACTLY ${limit} items.`;
         precisionPercent,
         avgTimeSeconds,
         attempts,
-        provider: requestedProvider,
       } = req.body ?? {};
 
       if (!className || !topicTitle || !Array.isArray(attempts)) {
         res.status(400).json({ error: 'className, topicTitle, and attempts are required.' });
         return;
       }
-
-      const activeProvider = resolveProvider(
-        typeof requestedProvider === 'string' ? requestedProvider : 'auto'
-      );
 
       const attemptDigest = attempts
         .map(
@@ -950,7 +750,7 @@ Ensure "questions" has EXACTLY ${limit} items.`;
         )
         .join('\n');
 
-      const prompt = `Analyze this ${className} student's completed quiz on "${topicTitle}".
+      const prompt = `Analyze this ${className} student's completed NCERT quiz on "${topicTitle}".
 Results:
 - Score: ${correctCount} out of ${totalAttempted} attempted
 - Precision: ${precisionPercent}%
@@ -967,64 +767,47 @@ Provide targeted, encouraging, and mathematically actionable coaching:
 5. "focusReason": 1-2 sentences explaining why focusing on that subtopic will directly improve their solving speed and precision.
 6. "recommendedSheetPage": The exact study sheet page number (integer 1-10) most relevant to that focus subtopic.`;
 
-      let rawJsonText = '';
-      if (activeProvider === 'chatgpt') {
-        const jsonContract = `Return ONLY valid JSON:
-{
-  "overallFeedback": "string",
-  "hints": ["string", "string", "string"],
-  "speedTips": ["string", "string", "string"],
-  "focusSubtopic": "string",
-  "focusReason": "string",
-  "recommendedSheetPage": 1
-}`;
-        rawJsonText = await callOpenAIChatJson(
-          'You are an encouraging, precise mathematics tutor analyzing quiz telemetry in strict JSON.',
-          `${prompt}\n\n${jsonContract}`
-        );
-      } else {
-        const ai = getGeminiClient();
-        const response = await withRetry((model) =>
-          ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              thinkingConfig: {
-                thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
-              },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  overallFeedback: { type: Type.STRING },
-                  hints: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  speedTips: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  focusSubtopic: { type: Type.STRING },
-                  focusReason: { type: Type.STRING },
-                  recommendedSheetPage: { type: Type.INTEGER },
-                },
-                required: [
-                  'overallFeedback',
-                  'hints',
-                  'speedTips',
-                  'focusSubtopic',
-                  'focusReason',
-                  'recommendedSheetPage',
-                ],
-              },
+      const ai = getGeminiClient();
+      const parsed = await withRetry(async (model, signal) => {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            abortSignal: signal,
+            thinkingConfig: {
+              thinkingLevel: model === FALLBACK_MODEL_NAME ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
             },
-          })
-        );
-        rawJsonText = response.text ?? '';
-      }
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                overallFeedback: { type: Type.STRING },
+                hints: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                speedTips: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                focusSubtopic: { type: Type.STRING },
+                focusReason: { type: Type.STRING },
+                recommendedSheetPage: { type: Type.INTEGER },
+              },
+              required: [
+                'overallFeedback',
+                'hints',
+                'speedTips',
+                'focusSubtopic',
+                'focusReason',
+                'recommendedSheetPage',
+              ],
+            },
+          },
+        });
+        return extractJsonObject(response.text ?? '') as Record<string, unknown>;
+      });
 
-      const parsed = extractJsonObject(rawJsonText) as Record<string, unknown>;
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatErrorStatus(err);

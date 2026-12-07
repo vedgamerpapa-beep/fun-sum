@@ -4,7 +4,7 @@ export type DifficultyPreset = 'early' | 'primary' | 'intermediate' | 'challenge
 
 export type PresentationStyle = 'horizontal' | 'vertical';
 
-export type AppSection = 'practice' | 'worksheet' | 'classes' | 'records' | 'guide' | 'history';
+export type AppSection = 'practice' | 'classes' | 'records' | 'journey' | 'history';
 
 export interface GeneratorConfig {
   operations: OperationType[];
@@ -50,6 +50,8 @@ export interface AttemptRecord {
 export interface SessionSummary {
   id: string;
   completedAt: string;
+  completedAtIso?: string;
+  classLevel?: number | null;
   operationsLabel: string;
   rangeLabel: string;
   totalSums: number;

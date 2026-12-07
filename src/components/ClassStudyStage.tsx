@@ -1,30 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Calendar,
-  ExternalLink,
-  RefreshCw,
 } from 'lucide-react';
 import {
   BASELINE_TOPICS_BY_CLASS,
   CLASS_PROFILES,
-  CURRICULUM_BOARDS,
 } from '../data/classCurriculum';
 import {
   ChapterTestRecord,
   ClassProfile,
   CurriculumBoard,
   CurriculumTopic,
+  FIXED_BOARD,
   McqAttempt,
   McqQuestion,
-  SheetAiProvider,
   StudyPage,
   StudySheet,
-  SyncedClassTopics,
   TestCoachingReport,
-  TopicRefreshQuota,
 } from '../types/curriculum';
 import { SessionSummary } from '../types/math';
 import {
@@ -32,6 +26,9 @@ import {
   saveChapterRecord,
   updateChapterRecordCoaching,
 } from '../utils/chapterRecords';
+import { apiFetch, resolveApiBase } from '../utils/api';
+import { recordLessonPageRead } from '../utils/learnerJourney';
+import { safeGetItem, safeSetItem } from '../utils/safeStorage';
 import { StudySheetReader } from './StudySheetReader';
 import { TestSummaryStage } from './TestSummaryStage';
 import { TopicQuizStage } from './TopicQuizStage';
@@ -53,87 +50,8 @@ interface ClassStudyStageProps {
 
 type StudyPhase = 'browse' | 'sheet' | 'quiz' | 'summary';
 
-const MAX_MONTHLY_REFRESHES = 3;
-const TOPIC_CACHE_PREFIX = 'sumcraft_class_topics_v2_';
+const FIXED_QUESTION_LIMIT = 10;
 const SHEET_CACHE_PREFIX = 'sumcraft_study_sheet_v2_';
-const REFRESH_QUOTA_KEY = 'sumcraft_topic_refresh_quota_v1';
-const AI_PROVIDER_KEY = 'sumcraft_ai_provider_v1';
-
-function readStoredProvider(): SheetAiProvider {
-  try {
-    const saved = window.localStorage.getItem(AI_PROVIDER_KEY);
-    if (saved === 'gemini' || saved === 'chatgpt') {
-      return saved;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return 'chatgpt';
-}
-
-function getTodayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function getCurrentMonthKey(): string {
-  return new Date().toISOString().slice(0, 7); // YYYY-MM
-}
-
-function getFormattedToday(): string {
-  return new Date().toLocaleDateString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
-}
-
-function getQuotaEntryKey(monthKey: string, classNumber: number, topicId: string): string {
-  return `${monthKey}__c${classNumber}__${topicId}`;
-}
-
-function readQuotaStore(): Record<string, TopicRefreshQuota> {
-  try {
-    const raw = window.localStorage.getItem(REFRESH_QUOTA_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, TopicRefreshQuota>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function getTopicQuota(classNumber: number, topicId: string): TopicRefreshQuota {
-  const monthKey = getCurrentMonthKey();
-  const store = readQuotaStore();
-  const entry = store[getQuotaEntryKey(monthKey, classNumber, topicId)];
-  if (entry && entry.monthKey === monthKey) {
-    return entry;
-  }
-  return {
-    used: 0,
-    max: MAX_MONTHLY_REFRESHES,
-    monthKey,
-    lastRefreshedAt: null,
-  };
-}
-
-function incrementTopicQuota(classNumber: number, topicId: string): TopicRefreshQuota {
-  const monthKey = getCurrentMonthKey();
-  const store = readQuotaStore();
-  const key = getQuotaEntryKey(monthKey, classNumber, topicId);
-  const current = getTopicQuota(classNumber, topicId);
-  const updated: TopicRefreshQuota = {
-    used: Math.min(MAX_MONTHLY_REFRESHES, current.used + 1),
-    max: MAX_MONTHLY_REFRESHES,
-    monthKey,
-    lastRefreshedAt: new Date().toISOString(),
-  };
-  store[key] = updated;
-  try {
-    window.localStorage.setItem(REFRESH_QUOTA_KEY, JSON.stringify(store));
-  } catch {
-    // ignore storage errors
-  }
-  return updated;
-}
 
 export function ClassStudyStage({
   onRecordSession,
@@ -142,51 +60,14 @@ export function ClassStudyStage({
   onRecordsUpdated,
 }: ClassStudyStageProps) {
   const [selectedClassNum, setSelectedClassNum] = useState<number>(6);
-  const [board, setBoard] = useState<CurriculumBoard>('NCERT / CBSE');
-  const [questionLimit, setQuestionLimit] = useState<number>(10);
-  const [aiProvider, setAiProvider] = useState<SheetAiProvider>(readStoredProvider);
-  const aiProviderRef = useRef<SheetAiProvider>(aiProvider);
-  const [providerStatus, setProviderStatus] = useState<{
-    chatgptConfigured: boolean;
-    geminiConfigured: boolean;
-    openAiModel: string;
-  } | null>(null);
+  const board: CurriculumBoard = FIXED_BOARD;
   const [phase, setPhase] = useState<StudyPhase>('browse');
   const activeRecordIdRef = useRef<string | null>(null);
 
-  const handleSelectProvider = (next: SheetAiProvider) => {
-    setAiProvider(next);
-    aiProviderRef.current = next;
-    setSheetError(null);
-    setRefreshError(null);
-    try {
-      window.localStorage.setItem(AI_PROVIDER_KEY, next);
-    } catch {
-      // ignore storage errors
-    }
-  };
-
+  // Pre-resolve API base in the background without blocking interactions
   useEffect(() => {
-    let active = true;
-    fetch('/api/curriculum/providers')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data) {
-          setProviderStatus(data);
-        }
-      })
-      .catch(() => {
-        // ignore provider probe error
-      });
-    return () => {
-      active = false;
-    };
+    void resolveApiBase();
   }, []);
-
-  // Synced topics state
-  const [syncedData, setSyncedData] = useState<SyncedClassTopics | null>(null);
-  const [isSyncingTopics, setIsSyncingTopics] = useState(false);
-  const [syncError, setSyncError] = useState<string | null>(null);
 
   // Active topic & 10-page study sheet state
   const [activeTopic, setActiveTopic] = useState<CurriculumTopic | null>(null);
@@ -194,12 +75,18 @@ export function ClassStudyStage({
   const [sheetInitialPage, setSheetInitialPage] = useState<number>(1);
   const [isGeneratingSheet, setIsGeneratingSheet] = useState(false);
   const [isLoadingMorePages, setIsLoadingMorePages] = useState(false);
-  const [isRefreshingSheet, setIsRefreshingSheet] = useState(false);
   const [sheetProgressText, setSheetProgressText] = useState<string>('');
   const [sheetError, setSheetError] = useState<string | null>(null);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
-  const [quotaVersion, setQuotaVersion] = useState<number>(0);
   const sheetAbortRef = useRef<AbortController | null>(null);
+  const quizAbortRef = useRef<AbortController | null>(null);
+
+  // Abort any active network requests if the user leaves Class Study
+  useEffect(() => {
+    return () => {
+      sheetAbortRef.current?.abort();
+      quizAbortRef.current?.abort();
+    };
+  }, []);
 
   // Quiz state
   const [questions, setQuestions] = useState<McqQuestion[]>([]);
@@ -213,9 +100,29 @@ export function ClassStudyStage({
   const [isLoadingCoaching, setIsLoadingCoaching] = useState(false);
   const [coachingError, setCoachingError] = useState<string | null>(null);
 
-  const selectedClass =
-    CLASS_PROFILES.find((c) => c.classNumber === selectedClassNum) ?? CLASS_PROFILES[5];
-  const todayDate = getTodayIsoDate();
+  const selectedClass = useMemo(
+    () => CLASS_PROFILES.find((c) => c.classNumber === selectedClassNum) ?? CLASS_PROFILES[5],
+    [selectedClassNum]
+  );
+
+  const displayedTopics: CurriculumTopic[] = useMemo(
+    () => BASELINE_TOPICS_BY_CLASS[selectedClassNum] ?? [],
+    [selectedClassNum]
+  );
+
+  // Memoize cached sheet existence per class
+  const cachedTopicIds = useMemo(() => {
+    void phase;
+    const cached = new Set<string>();
+    for (const topic of displayedTopics) {
+      const cacheKey = `${SHEET_CACHE_PREFIX}${board}_c${selectedClassNum}_${topic.id}`;
+      const legacyKey = `${SHEET_CACHE_PREFIX}NCERT / CBSE_c${selectedClassNum}_${topic.id}`;
+      if (safeGetItem(cacheKey) ?? safeGetItem(legacyKey)) {
+        cached.add(topic.id);
+      }
+    }
+    return cached;
+  }, [displayedTopics, selectedClassNum, board, phase]);
 
   // Apply external jump target from Chapter Records
   useEffect(() => {
@@ -223,34 +130,33 @@ export function ClassStudyStage({
     const targetClass =
       CLASS_PROFILES.find((c) => c.classNumber === initialSelection.classNumber) ??
       CLASS_PROFILES[5];
-    const targetBoard = initialSelection.board;
+    const targetBoard: CurriculumBoard = FIXED_BOARD;
 
     setSelectedClassNum(targetClass.classNumber);
-    setBoard(targetBoard);
     setPhase('browse');
     setSheetError(null);
-    setRefreshError(null);
     setQuizError(null);
 
     if (initialSelection.topicId) {
       const targetTopics = BASELINE_TOPICS_BY_CLASS[targetClass.classNumber] ?? [];
       const matched = targetTopics.find((t) => t.id === initialSelection.topicId);
       const cacheKey = `${SHEET_CACHE_PREFIX}${targetBoard}_c${targetClass.classNumber}_${initialSelection.topicId}`;
+      const legacyCacheKey = `${SHEET_CACHE_PREFIX}NCERT / CBSE_c${targetClass.classNumber}_${initialSelection.topicId}`;
       try {
-        const cached = window.localStorage.getItem(cacheKey);
+        const cached = safeGetItem(cacheKey) ?? safeGetItem(legacyCacheKey);
         if (cached) {
           const parsed = JSON.parse(cached) as StudySheet;
           if (parsed.pages?.length >= 5) {
             const fallbackTopic: CurriculumTopic = matched ?? {
               id: initialSelection.topicId,
               title: parsed.topicTitle,
-              subtitle: parsed.summaryOverview || 'Synced chapter topic',
+              subtitle: parsed.summaryOverview || 'Core chapter topic',
               thinkingFocus: targetClass.thinkingCapability,
               coreSubtopics: [],
               bookUpdateNote: '',
               isUpdatedToday: true,
               difficultyBand: targetClass.stage,
-              recommendedQuestionLimit: 10,
+              recommendedQuestionLimit: FIXED_QUESTION_LIMIT,
             };
             setActiveTopic(fallbackTopic);
             setStudySheet(parsed);
@@ -276,12 +182,12 @@ export function ClassStudyStage({
               bookUpdateNote: `Aligned with ${targetBoard} ${targetClass.name} syllabus.`,
               isUpdatedToday: false,
               difficultyBand: targetClass.stage,
-              recommendedQuestionLimit: 10,
+              recommendedQuestionLimit: FIXED_QUESTION_LIMIT,
             }
           : undefined);
 
       if (targetTopic) {
-        void handleOpenTopicSheet(targetTopic, false, {
+        void handleOpenTopicSheet(targetTopic, {
           classProfile: targetClass,
           board: targetBoard,
         });
@@ -290,99 +196,23 @@ export function ClassStudyStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSelection]);
 
-  // Load cached daily sync for (board, classNumber, todayDate) if already synced today
-  useEffect(() => {
-    setSyncError(null);
-    const cacheKey = `${TOPIC_CACHE_PREFIX}${board}_${selectedClassNum}_${todayDate}`;
-    try {
-      const raw = window.localStorage.getItem(cacheKey);
-      if (raw) {
-        setSyncedData(JSON.parse(raw) as SyncedClassTopics);
-        return;
-      }
-    } catch {
-      // ignore localStorage read errors
-    }
-    setSyncedData(null);
-  }, [board, selectedClassNum, todayDate]);
-
-  const displayedTopics: CurriculumTopic[] =
-    syncedData?.topics ?? BASELINE_TOPICS_BY_CLASS[selectedClassNum] ?? [];
-
-  const getSheetCacheKey = (classNum: number, topicId: string) =>
-    `${SHEET_CACHE_PREFIX}${board}_c${classNum}_${topicId}`;
-
-  const hasCachedSheet = (classNum: number, topicId: string): boolean => {
-    try {
-      return Boolean(window.localStorage.getItem(getSheetCacheKey(classNum, topicId)));
-    } catch {
-      return false;
-    }
-  };
-
-  const handleSyncDailyTopics = async () => {
-    setIsSyncingTopics(true);
-    setSyncError(null);
-    try {
-      const baseline = BASELINE_TOPICS_BY_CLASS[selectedClassNum] ?? [];
-      const res = await fetch('/api/curriculum/topics', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          classNumber: selectedClass.classNumber,
-          className: selectedClass.name,
-          thinkingCapability: selectedClass.thinkingCapability,
-          questionFramingStyle: selectedClass.questionFramingStyle,
-          board,
-          todayDate,
-          baselineTopics: baseline,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not sync daily syllabus updates.');
-      }
-
-      const nextSynced = data as SyncedClassTopics;
-      setSyncedData(nextSynced);
-      try {
-        const cacheKey = `${TOPIC_CACHE_PREFIX}${board}_${selectedClassNum}_${todayDate}`;
-        window.localStorage.setItem(cacheKey, JSON.stringify(nextSynced));
-      } catch {
-        // ignore quota errors
-      }
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Failed to sync daily topics.');
-    } finally {
-      setIsSyncingTopics(false);
-    }
-  };
-
   const streamGenerateSheet = async (
     topic: CurriculumTopic,
-    refreshNumber: number,
     targetOverride?: {
       classProfile: ClassProfile;
       board: CurriculumBoard;
-      provider?: SheetAiProvider;
     }
   ): Promise<StudySheet> => {
     const activeClass = targetOverride?.classProfile ?? selectedClass;
     const activeBoard = targetOverride?.board ?? board;
-    const activeProvider = targetOverride?.provider ?? aiProviderRef.current;
-    const providerLabel = activeProvider === 'chatgpt' ? 'ChatGPT' : 'Gemini AI';
-    const endpoint =
-      activeProvider === 'chatgpt'
-        ? '/api/curriculum/chatgpt-sheet-stream'
-        : '/api/curriculum/sheet-stream';
     const variationSeed = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    setSheetProgressText(`Connecting to ${providerLabel} sheet stream (Pages 1–3)...`);
+    setSheetProgressText('Connecting to Gemini AI stream (Pages 1–3)...');
 
     sheetAbortRef.current?.abort();
     const controller = new AbortController();
     sheetAbortRef.current = controller;
 
-    const res = await fetch(endpoint, {
+    const res = await apiFetch('/api/curriculum/sheet-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
@@ -398,17 +228,16 @@ export function ClassStudyStage({
         thinkingFocus: topic.thinkingFocus,
         bookUpdateNote: topic.bookUpdateNote,
         coreSubtopics: topic.coreSubtopics,
-        refreshNumber,
         variationSeed,
-        provider: activeProvider,
+        provider: 'gemini',
       }),
     });
 
     if (!res.ok || !res.body) {
       const errBody = await res
         .json()
-        .catch(() => ({ error: `Failed to connect to ${providerLabel} sheet stream.` }));
-      throw new Error(errBody.error || `Failed to generate ${providerLabel} study sheet.`);
+        .catch(() => ({ error: 'Failed to connect to Gemini AI study sheet stream.' }));
+      throw new Error(errBody.error || 'Failed to generate Gemini AI study sheet.');
     }
 
     const reader = res.body.getReader();
@@ -422,6 +251,9 @@ export function ClassStudyStage({
       let eventName = 'message';
       const dataLines: string[] = [];
       for (const line of lines) {
+        if (line.startsWith(':')) {
+          continue; // SSE keepalive comment
+        }
         if (line.startsWith('event:')) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith('data:')) {
@@ -447,7 +279,6 @@ export function ClassStudyStage({
         accumulatedSheet = payload as unknown as StudySheet;
         setStudySheet(accumulatedSheet);
         setIsGeneratingSheet(false);
-        setIsRefreshingSheet(false);
         setIsLoadingMorePages(true);
         setPhase('sheet');
         return;
@@ -504,133 +335,106 @@ export function ClassStudyStage({
     }
 
     if (!accumulatedSheet || (accumulatedSheet as StudySheet).pages.length === 0) {
-      throw new Error('AI did not return study sheet pages. Please try again.');
+      throw new Error('Gemini did not return study sheet pages. Please try again.');
     }
 
     const finalSheet = accumulatedSheet as StudySheet;
-    try {
-      window.localStorage.setItem(
-        `${SHEET_CACHE_PREFIX}${activeBoard}_c${activeClass.classNumber}_${topic.id}`,
-        JSON.stringify(finalSheet)
-      );
-      onRecordsUpdated?.();
-    } catch {
-      // ignore storage quota
-    }
+    safeSetItem(
+      `${SHEET_CACHE_PREFIX}${activeBoard}_c${activeClass.classNumber}_${topic.id}`,
+      JSON.stringify(finalSheet)
+    );
+    recordLessonPageRead(finalSheet, 1);
+    onRecordsUpdated?.();
 
     return finalSheet;
   };
 
   const handleOpenTopicSheet = async (
     topic: CurriculumTopic,
-    forceRefresh = false,
     targetOverride?: {
       classProfile: ClassProfile;
       board: CurriculumBoard;
-      provider?: SheetAiProvider;
     }
   ) => {
     const activeClass = targetOverride?.classProfile ?? selectedClass;
     const activeBoard = targetOverride?.board ?? board;
-    const activeProvider = targetOverride?.provider ?? aiProviderRef.current;
 
     setActiveTopic(topic);
     setSheetError(null);
-    setRefreshError(null);
     setQuizError(null);
     setSheetInitialPage(1);
 
     const cacheKey = `${SHEET_CACHE_PREFIX}${activeBoard}_c${activeClass.classNumber}_${topic.id}`;
-
-    if (!forceRefresh) {
-      try {
-        const cached = window.localStorage.getItem(cacheKey);
-        if (cached) {
-          const parsed = JSON.parse(cached) as StudySheet;
-          if (parsed.pages?.length >= 5) {
-            setStudySheet(parsed);
-            setIsLoadingMorePages(false);
-            setPhase('sheet');
-            return;
-          }
-        }
-      } catch {
-        // ignore cache errors
-      }
-    }
-
-    if (forceRefresh) {
-      const quota = getTopicQuota(activeClass.classNumber, topic.id);
-      if (quota.used >= quota.max) {
-        setRefreshError(
-          `Monthly refresh limit reached (0 of ${quota.max} refreshes left for ${topic.title} in ${activeClass.name} this month).`
-        );
-        return;
-      }
-      setIsRefreshingSheet(true);
-    } else {
-      setIsGeneratingSheet(true);
-    }
+    const legacyCacheKey = `${SHEET_CACHE_PREFIX}NCERT / CBSE_c${activeClass.classNumber}_${topic.id}`;
 
     try {
-      const currentQuota = getTopicQuota(activeClass.classNumber, topic.id);
-      const nextRefreshNumber = forceRefresh ? currentQuota.used + 1 : 0;
+      const cached = safeGetItem(cacheKey) ?? safeGetItem(legacyCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached) as StudySheet;
+        if (parsed.pages?.length >= 5) {
+          setStudySheet(parsed);
+          setIsLoadingMorePages(false);
+          setPhase('sheet');
+          return;
+        }
+      }
+    } catch {
+      // ignore cache errors
+    }
 
-      await streamGenerateSheet(topic, nextRefreshNumber, {
+    setIsGeneratingSheet(true);
+
+    try {
+      await streamGenerateSheet(topic, {
         classProfile: activeClass,
         board: activeBoard,
-        provider: activeProvider,
       });
-
-      if (forceRefresh) {
-        incrementTopicQuota(activeClass.classNumber, topic.id);
-        setQuotaVersion((v) => v + 1);
-      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
       const msg =
-        err instanceof Error ? err.message : 'Failed to generate AI study sheet.';
-      if (forceRefresh) {
-        setRefreshError(msg);
-      } else {
-        setSheetError(msg);
-      }
+        err instanceof Error ? err.message : 'Failed to generate Gemini study sheet.';
+      setSheetError(msg);
     } finally {
       setIsGeneratingSheet(false);
-      setIsRefreshingSheet(false);
       setIsLoadingMorePages(false);
       setSheetProgressText('');
     }
   };
 
   const handleStartQuiz = async () => {
-    if (!studySheet) return;
+    if (!studySheet || isGeneratingQuiz) return;
     setIsGeneratingQuiz(true);
     setQuizError(null);
+
+    quizAbortRef.current?.abort();
+    const controller = new AbortController();
+    quizAbortRef.current = controller;
+
     try {
-      const res = await fetch('/api/curriculum/questions', {
+      const res = await apiFetch('/api/curriculum/questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           classNumber: selectedClass.classNumber,
           className: selectedClass.name,
           thinkingCapability: selectedClass.thinkingCapability,
           questionFramingStyle: selectedClass.questionFramingStyle,
           topicTitle: studySheet.topicTitle,
-          questionLimit,
+          questionLimit: FIXED_QUESTION_LIMIT,
           pages: studySheet.pages,
-          provider: studySheet.provider ?? aiProviderRef.current,
+          provider: 'gemini',
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to generate topic quiz questions.');
+        throw new Error(data.error || 'Failed to generate 10-marker test questions.');
       }
       const generatedQuestions = (data.questions || []) as McqQuestion[];
       if (generatedQuestions.length === 0) {
-        throw new Error('No questions were returned for this topic.');
+        throw new Error('No test questions were returned for this topic.');
       }
       setQuestions(generatedQuestions);
       setAttempts([]);
@@ -638,7 +442,10 @@ export function ClassStudyStage({
       setCoachingError(null);
       setPhase('quiz');
     } catch (err) {
-      setQuizError(err instanceof Error ? err.message : 'Failed to create quiz.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setQuizError(err instanceof Error ? err.message : 'Failed to create 10-marker test.');
     } finally {
       setIsGeneratingQuiz(false);
     }
@@ -663,7 +470,7 @@ export function ClassStudyStage({
         : 0;
 
     try {
-      const res = await fetch('/api/curriculum/analyze', {
+      const res = await apiFetch('/api/curriculum/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -681,12 +488,12 @@ export function ClassStudyStage({
             timeMs: a.timeMs,
             prompt: a.prompt,
           })),
-          provider: studySheet.provider ?? aiProviderRef.current,
+          provider: 'gemini',
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Could not generate performance coaching.');
+        throw new Error(data.error || 'Could not generate Gemini performance coaching.');
       }
       const report = data as TestCoachingReport;
       setCoaching(report);
@@ -710,6 +517,7 @@ export function ClassStudyStage({
   const handleFinishQuiz = (completedAttempts: McqAttempt[], durationMs: number) => {
     setAttempts(completedAttempts);
     setTotalTimeMs(durationMs);
+    setQuizError(null);
     setPhase('summary');
 
     const totalAttempted = completedAttempts.length;
@@ -788,15 +596,12 @@ export function ClassStudyStage({
   if (phase === 'browse' && isGeneratingSheet && activeTopic) {
     return (
       <section
-        aria-label="Generating AI study sheet"
+        aria-label="Generating Gemini AI study sheet"
         className="rounded-xl border border-slate-200 bg-white p-8 sm:p-10"
       >
         <div className="max-w-xl">
           <div className="text-xs font-medium text-slate-500">
-            {selectedClass.name} · {board} ·{' '}
-            {aiProvider === 'chatgpt'
-              ? `ChatGPT Sheet Stream (${providerStatus?.openAiModel || 'gpt-4o-mini'})`
-              : 'Gemini AI Sheet Stream'}
+            {selectedClass.name} · {board} · Gemini AI Study Sheet
           </div>
           <h2 className="mt-2 text-2xl font-bold text-slate-900">
             Preparing 10-Page Study Sheet: {activeTopic.title}
@@ -830,25 +635,19 @@ export function ClassStudyStage({
 
   // Phase 2: 10-Page Study Sheet Reader
   if (phase === 'sheet' && studySheet && activeTopic) {
-    // quotaVersion referenced to ensure fresh read on quota update
-    void quotaVersion;
-    const activeQuota = getTopicQuota(selectedClass.classNumber, activeTopic.id);
     return (
       <StudySheetReader
         sheet={studySheet}
-        questionLimit={questionLimit}
         initialPage={sheetInitialPage}
         isGeneratingQuiz={isGeneratingQuiz}
         isLoadingMorePages={isLoadingMorePages}
-        isRefreshingSheet={isRefreshingSheet}
-        refreshesUsed={activeQuota.used}
-        maxMonthlyRefreshes={activeQuota.max}
         quizError={quizError}
-        refreshError={refreshError}
-        onChangeQuestionLimit={setQuestionLimit}
-        onRefreshSheet={() => handleOpenTopicSheet(activeTopic, true)}
         onBackToTopics={() => setPhase('browse')}
         onStartQuiz={handleStartQuiz}
+        onPageViewed={(pageNum) => {
+          recordLessonPageRead(studySheet, pageNum);
+          onRecordsUpdated?.();
+        }}
       />
     );
   }
@@ -873,6 +672,7 @@ export function ClassStudyStage({
   if (phase === 'summary' && studySheet) {
     return (
       <TestSummaryStage
+        classNumber={selectedClass.classNumber}
         classNameLabel={selectedClass.name}
         board={board}
         topicTitle={studySheet.topicTitle}
@@ -881,6 +681,8 @@ export function ClassStudyStage({
         coaching={coaching}
         isLoadingCoaching={isLoadingCoaching}
         coachingError={coachingError}
+        isGeneratingQuiz={isGeneratingQuiz}
+        quizError={quizError}
         onRetryCoaching={() =>
           requestCoachingAnalysis(attempts, totalTimeMs, activeRecordIdRef.current)
         }
@@ -892,74 +694,18 @@ export function ClassStudyStage({
     );
   }
 
-  // Phase 1: Class List, Daily Book Update Sync & Topic Selection
+  // Phase 1: Class List & Topic Selection
   return (
-    <section aria-label="Class curriculum and daily study sheets" className="space-y-6">
-      {/* Class Selector & Curriculum Board */}
+    <section aria-label="Class curriculum and study sheets" className="space-y-6">
+      {/* Class Selector */}
       <div className="rounded-xl border border-slate-200 bg-white p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-5">
-          <div>
-            <h2 className="text-xl font-bold text-slate-900">
-              Select Your Class & Curriculum
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              AI builds fresh 10-page study sheets for each topic, with 3 monthly refreshes per independent topic in your selected class.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
-                Sheet Stream:
-              </span>
-              <div
-                role="group"
-                aria-label="Study sheet stream provider"
-                className="flex items-center gap-1 rounded-lg bg-slate-100 p-1"
-              >
-                <button
-                  type="button"
-                  onClick={() => handleSelectProvider('chatgpt')}
-                  className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    aiProvider === 'chatgpt'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  ChatGPT
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectProvider('gemini')}
-                  className={`min-h-[32px] rounded-md px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    aiProvider === 'gemini'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Gemini
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <label htmlFor="board-select" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
-                Book Standard:
-              </label>
-              <select
-                id="board-select"
-                value={board}
-                onChange={(e) => setBoard(e.target.value as CurriculumBoard)}
-                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
-              >
-                {CURRICULUM_BOARDS.map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+        <div className="border-b border-slate-200 pb-5">
+          <h2 className="text-xl font-bold text-slate-900">
+            Select Your Class · NCERT Curriculum
+          </h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Gemini AI builds 10-page NCERT study sheets and end-of-chapter 10-marker tests tailored to your class.
+          </p>
         </div>
 
         {/* Classes 1 to 12 Selector Grid */}
@@ -990,166 +736,45 @@ export function ClassStudyStage({
           })}
         </div>
 
-        {/* Selected Class Cognitive Profile + Daily Sync Bar */}
+        {/* Selected Class Cognitive Profile */}
         <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="max-w-2xl">
-              <div className="text-xs font-medium text-slate-500">
-                {selectedClass.name} · {selectedClass.stage} · Ages {selectedClass.ageRange}
-              </div>
-              <p className="mt-1 text-sm font-medium text-slate-900">
-                Thinking Capability: {selectedClass.thinkingCapability}
-              </p>
-              <p className="mt-1 text-xs text-slate-600">
-                Question Framing: {selectedClass.questionFramingStyle}
-              </p>
+          <div className="max-w-3xl">
+            <div className="text-xs font-medium text-slate-500">
+              {selectedClass.name} · {selectedClass.stage} · Ages {selectedClass.ageRange}
             </div>
-
-            <div className="flex flex-col items-start sm:items-end gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleSyncDailyTopics}
-                disabled={isSyncingTopics}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${isSyncingTopics ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                {isSyncingTopics
-                  ? 'Checking Book Updates...'
-                  : 'Sync Today’s Book Updates'}
-              </button>
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
-                <Calendar className="h-3 w-3" aria-hidden="true" />
-                {syncedData
-                  ? `Synced for ${syncedData.syncedDate}`
-                  : `Baseline ready · ${getFormattedToday()}`}
-              </span>
-            </div>
+            <p className="mt-1 text-sm font-medium text-slate-900">
+              Thinking Capability: {selectedClass.thinkingCapability}
+            </p>
+            <p className="mt-1 text-xs text-slate-600">
+              Question Framing: {selectedClass.questionFramingStyle}
+            </p>
           </div>
-
-          {syncedData && (
-            <div className="mt-3 border-t border-slate-200 pt-3 text-xs text-slate-700 space-y-2">
-              <div>
-                <strong>Daily Syllabus Update:</strong> {syncedData.updateSummary}
-              </div>
-              {syncedData.sources.length > 0 && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
-                  <span className="font-semibold text-slate-700">Book References:</span>
-                  {syncedData.sources.map((src, i) => (
-                    <a
-                      key={i}
-                      href={src.uri}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-blue-700 hover:underline truncate max-w-[220px]"
-                    >
-                      <span className="truncate">{src.title}</span>
-                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    </a>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {syncError && (
-            <div
-              role="alert"
-              className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-800"
-            >
-              {syncError}
-            </div>
-          )}
         </div>
       </div>
 
-      {/* Question Limit Bar + Topics List */}
+      {/* Topics List */}
       <div className="rounded-xl border border-slate-200 bg-white p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 mb-5">
-          <div>
-            <h3 className="text-lg font-bold text-slate-900">
-              {selectedClass.name} Core Topics ({displayedTopics.length})
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Set your question limit, open any topic’s AI 10-page study sheet, or refresh for brand-new material (3 refreshes/month per topic).
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <label
-              htmlFor="topic-question-limit"
-              className="text-xs font-semibold text-slate-700 whitespace-nowrap"
-            >
-              Test Question Limit:
-            </label>
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-              {[5, 10, 15, 20].map((num) => (
-                <button
-                  key={num}
-                  type="button"
-                  onClick={() => setQuestionLimit(num)}
-                  className={`min-h-[32px] rounded-md px-2.5 text-xs font-mono font-semibold tabular-nums transition-colors whitespace-nowrap shrink-0 ${
-                    questionLimit === num
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {num}
-                </button>
-              ))}
-            </div>
-            <input
-              id="topic-question-limit"
-              type="number"
-              min={3}
-              max={30}
-              value={questionLimit}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (!Number.isNaN(v)) {
-                  setQuestionLimit(Math.max(3, Math.min(30, v)));
-                }
-              }}
-              className="w-16 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none"
-            />
-          </div>
+        <div className="border-b border-slate-200 pb-4 mb-5">
+          <h3 className="text-lg font-bold text-slate-900">
+            {selectedClass.name} Core Topics ({displayedTopics.length})
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Open any topic’s Gemini AI 10-page study sheet and take the 10-marker test at the end.
+          </p>
         </div>
 
-        {(sheetError || refreshError) && (
+        {sheetError && (
           <div
             role="alert"
-            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
+            className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
           >
-            <span>{sheetError || refreshError}</span>
-            {activeTopic &&
-              (sheetError || refreshError || '').includes('OPENAI_API_KEY') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleSelectProvider('gemini');
-                    void handleOpenTopicSheet(activeTopic, Boolean(refreshError), {
-                      classProfile: selectedClass,
-                      board,
-                      provider: 'gemini',
-                    });
-                  }}
-                  className="inline-flex min-h-[32px] items-center rounded-md border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-800 hover:bg-red-100 whitespace-nowrap shrink-0"
-                >
-                  Use Gemini Stream & Retry
-                </button>
-              )}
+            {sheetError}
           </div>
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {displayedTopics.map((topic) => {
-            void quotaVersion;
-            const quota = getTopicQuota(selectedClass.classNumber, topic.id);
-            const refreshesLeft = Math.max(0, quota.max - quota.used);
-            const cachedExists = hasCachedSheet(selectedClass.classNumber, topic.id);
-            const isThisRefreshing = isRefreshingSheet && activeTopic?.id === topic.id;
+            const cachedExists = cachedTopicIds.has(topic.id);
 
             return (
               <article
@@ -1159,10 +784,6 @@ export function ClassStudyStage({
                 <div>
                   <div className="text-xs font-medium text-slate-500">
                     {selectedClass.name} · {topic.difficultyBand}
-                    {topic.isUpdatedToday ? ' · Updated Today' : ''} ·{' '}
-                    <span className="tabular-nums">
-                      {refreshesLeft}/{quota.max} monthly refreshes left
-                    </span>
                   </div>
                   <h4 className="mt-1.5 text-base font-bold text-slate-900">
                     {topic.title}
@@ -1189,41 +810,19 @@ export function ClassStudyStage({
 
                 <div className="mt-5 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
                   <span className="font-mono text-xs text-slate-500 tabular-nums">
-                    10 pages · {questionLimit} Qs
+                    10 pages · 10-marker test
                   </span>
 
-                  <div className="flex items-center gap-2">
-                    {cachedExists && (
-                      <button
-                        type="button"
-                        disabled={refreshesLeft <= 0 || isRefreshingSheet || isGeneratingSheet}
-                        onClick={() => handleOpenTopicSheet(topic, true)}
-                        title={
-                          refreshesLeft <= 0
-                            ? 'Monthly refresh limit reached (0/3 left)'
-                            : 'Generate fresh AI study material for this topic'
-                        }
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${isThisRefreshing ? 'animate-spin' : ''}`}
-                          aria-hidden="true"
-                        />
-                        {isThisRefreshing ? 'Refreshing...' : `Refresh (${refreshesLeft})`}
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={isGeneratingSheet || isRefreshingSheet}
-                      onClick={() => handleOpenTopicSheet(topic, false)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-400 whitespace-nowrap shrink-0"
-                    >
-                      <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      {cachedExists ? 'Open Sheet' : 'Open 10-Page Sheet'}
-                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={isGeneratingSheet}
+                    onClick={() => handleOpenTopicSheet(topic)}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-400 whitespace-nowrap shrink-0"
+                  >
+                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    {cachedExists ? 'Open Sheet' : 'Open 10-Page Sheet'}
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
                 </div>
               </article>
             );
